@@ -1,0 +1,277 @@
+# Contratos de la Release 2
+
+Acuerdos entre los módulos para que cada uno pueda desarrollar su parte sin esperar al otro.
+Si algo cambia, se cambia primero aquí y se avisa.
+
+## 1. Reparto
+
+| Aitana | David |
+| :-- | :-- |
+| WM_Registry: API REST con HTTPS, alta, baja y tokens caducables | Autenticación en la Central: socket con TLS, validación del token y clave única por WS |
+| WM_WS (Monitor y Engine): menú de registro y autenticación, cifrado y errores | Cifrado en la Central y opción de revocar claves |
+| WM_W: OpenWeather cada 4 s y cambio de ciudades en caliente | API_Central y parada por clima |
+| Front: web que consulta API_Central | Auditoría y despliegue en la nube |
+| WM_FO: enviar su IP para la auditoría | Base de datos: tablas nuevas |
+
+Van a medias: la memoria, las pruebas de caídas y los prompts (cada uno los suyos).
+Cada uno revisa el código del otro antes de fusionarlo: el profesor puede preguntar a cualquiera por cualquier módulo.
+
+## 2. Calendario
+
+| Fecha | Qué |
+| :-- | :-- |
+| 4 dic | Cerrar este documento. Subir a AWS una versión mínima (Central actual + Kafka) y mantenerla actualizada. |
+| 5-7 dic | Cada uno su parte, probando con respuestas simuladas. `common/cifrado.py` el primer día (David). |
+| A mitad de semana | Primera prueba juntos Monitor ↔ Central con TLS, autenticación y cifrado. |
+| 8-9 dic | Integración y despliegue completo: nube + PC 1 (FO y WM_W) + PC 2 (WS). |
+| 10-11 dic | Pruebas de caídas, memoria y explicarnos el código mutuamente. Extras (seguridad de Kafka) solo si sobra tiempo. |
+
+Cada push a `main` despliega con la base de datos vacía: después hay que volver a registrar las estaciones.
+No hacer push a `main` durante la corrección.
+
+## 3. Despliegue y configuración
+
+| Dónde | Qué | Puerto |
+| :-- | :-- | :-- |
+| Nube (AWS) | WM_Central (sockets de las WS) | 8080 |
+| Nube | Kafka | 9092 |
+| Nube | WM_Registry (HTTPS) | 8443 |
+| Nube | API_Central (HTTP) | 8000 |
+| Nube | Front (web) | 3000 |
+| PC 1 | WM_FO y WM_W | — |
+| PC 2 | WM_WS_M y WM_WS_E | 5001… (local) |
+
+Central, Registry y API_Central son **contenedores separados** que comparten la base de datos SQLite por un volumen.
+Si uno cae, los demás siguen.
+
+Nada de direcciones, claves ni tokens en el código: argumentos o variables de entorno (`.env`, que no se sube; sí se sube `.env.example`).
+
+| Variable | Quién la usa | Para qué |
+| :-- | :-- | :-- |
+| `DB_PATH` | Central, Registry, API_Central | Ruta de la BD compartida (`/data/water_management-db`) |
+| `REGISTRY_API_KEY` | Registry, Monitor, Postman | Clave de la cabecera `X-API-Key` del Registry |
+| `API_CENTRAL_KEY` | API_Central, WM_W | Clave de la cabecera `X-API-Key` para escribir en API_Central |
+| `TOKEN_HORAS` | Registry | Validez del token (por defecto 24) |
+| `OPENWEATHER_API_KEY` | WM_W | Clave de OpenWeather |
+| `REGISTRY_URL`, `API_CENTRAL_URL` | Monitor, WM_W, Front | Direcciones de los servicios |
+
+**Certificados:** uno autofirmado para la nube, con la IP pública de AWS en el SAN, válido para el Registry y el socket de Central.
+La clave privada solo está en el servidor. El certificado público (`.crt`) lo llevan las WS para validar la conexión: **nunca `verify=False`**.
+
+## 4. Base de datos compartida
+
+SQLite en modo WAL y con `timeout=10` al conectar, porque la usan tres procesos. Cada tabla tiene **un único dueño que escribe**.
+Todos la crean con `CREATE TABLE IF NOT EXISTS` y el mismo esquema.
+
+**`credenciales`** — escribe el Registry, lee Central.
+
+| Columna | Tipo | Contenido |
+| :-- | :-- | :-- |
+| `id_estacion` | TEXT PK | ID de la WS |
+| `ubicacion` | TEXT | Localización indicada en el alta |
+| `hash_token` | TEXT | SHA-256 en hexadecimal del token. **El token nunca se guarda en claro.** |
+| `caduca` | REAL | Fecha de caducidad (`time.time()`) |
+| `alta` | REAL | Fecha del alta |
+
+**`claves`** — escribe Central.
+
+| Columna | Tipo | Contenido |
+| :-- | :-- | :-- |
+| `id_estacion` | TEXT PK | ID de la WS |
+| `clave` | TEXT | Clave de cifrado de esa WS (vacía si se ha revocado) |
+| `revocada` | INTEGER | 1 si Central ha revocado la clave |
+| `actualizada` | REAL | Fecha del último cambio |
+
+**`clima`** — escribe API_Central (con lo que envía WM_W), lee Central.
+
+| Columna | Tipo | Contenido |
+| :-- | :-- | :-- |
+| `id_estacion` | TEXT PK | ID de la WS |
+| `ciudad` | TEXT | Ciudad consultada |
+| `temperatura` | REAL | °C |
+| `condicion` | TEXT | Campo `weather[0].main` de OpenWeather (`Rain`, `Clear`…) |
+| `alerta` | INTEGER | 1 si no se puede regar |
+| `disponible` | INTEGER | 0 si WM_W no pudo consultar OpenWeather |
+| `mensaje` | TEXT | Texto del error, si lo hay |
+| `actualizado` | REAL | Hora de la última lectura |
+
+**`auditoria`** — escribe Central (y API_Central sus propios eventos).
+
+| Columna | Tipo | Contenido |
+| :-- | :-- | :-- |
+| `id` | INTEGER PK | Autonumérico |
+| `fecha` | TEXT | ISO 8601 con hora (`2026-12-05T10:31:02`) |
+| `quien` | TEXT | `WS_01`, `FO-1`, `CENTRAL`, `WM_W`… |
+| `ip` | TEXT | IP de origen |
+| `accion` | TEXT | Ver lista abajo |
+| `resultado` | TEXT | `OK` o `ERROR` |
+| `descripcion` | TEXT | Detalle y parámetros. **Nunca tokens ni claves.** |
+
+Acciones: `AUTENTICACION`, `REVOCACION`, `CAMBIO_ESTADO`, `FUGA`, `BLOQUEO`, `ACTIVACION`, `RIEGO_INICIO`, `RIEGO_FIN`,
+`ALERTA_CLIMA`, `FIN_ALERTA_CLIMA`, `ERROR_CIFRADO`, `ERROR`. Además de la tabla, Central escribe cada evento como una línea JSON en `auditoria.log`.
+
+`estaciones`, `operarios` y `riegos` siguen como en la Release 1 (las escribe Central).
+
+## 5. WM_Registry (Aitana)
+
+API REST con HTTPS. Todas las llamadas llevan la cabecera `X-API-Key`; sin ella o incorrecta: `401`.
+Debe poder usarse desde Postman: se subirá la colección exportada a `docs/`.
+
+| Método y ruta | Cuerpo | Respuestas |
+| :-- | :-- | :-- |
+| `POST /estaciones` | `{"id": "WS_01", "ubicacion": "Parque del Oeste"}` | `201 {"id", "token", "caduca"}` · `409` ya existe · `400` datos incorrectos |
+| `GET /estaciones/{id}` | — | `200 {"id", "ubicacion", "caduca", "caducado": false}` (nunca el token) · `404` |
+| `PUT /estaciones/{id}/token` | — | `200 {"token", "caduca"}`: token nuevo, el anterior deja de valer · `404` |
+| `DELETE /estaciones/{id}` | — | `204` · `404` |
+
+- Token: `secrets.token_urlsafe(32)`. Solo se devuelve en el `POST` y en el `PUT`.
+- `caduca` va en formato ISO 8601 en el JSON.
+- Ni el `id` ni la `ubicacion` pueden contener `#` (es el separador del protocolo).
+- Si el Registry está caído, la Central sigue validando tokens con la BD y el riego continúa.
+
+## 6. Monitor ↔ Central (socket)
+
+**Toda la conexión va dentro de TLS** (`ssl` de Python, con el certificado de la nube). Dentro, las tramas de siempre:
+`ENQ`/`ACK` y después `<STX>datos<ETX><LRC>`.
+
+### 6.1 Autenticación (sustituye al `REGISTRO` de la Release 1)
+
+Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los protege el TLS).
+
+| Mensaje | Sentido | Significado |
+| :-- | :-- | :-- |
+| `AUTH#<id>#<token>` | Monitor → Central | Pide entrar con el token del Registry |
+| `AUTH_OK#<id>#<clave>` | Central → Monitor | Correcto. Clave nueva de cifrado para esta WS |
+| `AUTH_KO#<id>#<motivo>` | Central → Monitor | Motivos: `NO_REGISTRADA`, `TOKEN_INVALIDO`, `TOKEN_CADUCADO`, `EN_USO` (ese ID ya está conectado) |
+
+- Central toma la ubicación de `credenciales`, genera una clave nueva en cada autenticación y la guarda en `claves`.
+- Tras `AUTH_KO`, Central cierra la conexión. El Monitor muestra el motivo y no reintenta solo con un token que no vale.
+- Una WS sin autenticar no puede enviar ningún otro mensaje.
+
+### 6.2 Cifrado
+
+- Algoritmo: **Fernet** (librería `cryptography`): AES-128-CBC + HMAC-SHA256.
+  Cifrado autenticado: el mensaje no se puede leer y cualquier cambio, o una clave distinta, se detecta (`InvalidToken`).
+  El resultado ya es texto en base64, así que nunca contiene el byte `ETX`.
+- *Pendiente de confirmar: Aitana proponía AES-256-GCM. Ambos valen; Fernet necesita menos código (gestiona el IV y la base64).*
+- Un único módulo común, `common/cifrado.py`, con `generar_clave()`, `cifrar(clave, texto)` y `descifrar(clave, texto)`.
+  `descifrar` lanza una excepción propia si la clave no corresponde.
+- Tras `AUTH_OK`, **todas** las tramas de datos llevan el mensaje cifrado en los dos sentidos: `<STX>cifrado<ETX><LRC>`.
+  El LRC se calcula sobre el texto cifrado. `ACK`, `NACK`, `ENQ` y `EOT` van en claro.
+- Por dentro, los mensajes son **los mismos de la Release 1** (`ESTADO`, `METRICAS`, `INICIAR_RIEGO`…).
+- El `<id>` de dentro del mensaje debe coincidir con el de la conexión autenticada; si no, Central lo rechaza y lo audita.
+
+### 6.3 Errores de cifrado
+
+| Mensaje | Sentido | Significado |
+| :-- | :-- | :-- |
+| `ERROR_CIFRADO#<id>` (en claro) | Quien no puede descifrar → el otro | "No entiendo tus mensajes" |
+
+- La trama se acusa con `ACK` (ha llegado bien); lo que falla es la clave.
+- Cada lado muestra "Mensajes con WM_Central no comprensibles" / "Imposible conectar con WS X. Mensajes no comprensibles."
+  Central lo audita y lo muestra el Front.
+- En cuanto llega un mensaje que se descifra bien, la incidencia se da por resuelta y se muestra la recuperación.
+
+### 6.4 Revocación
+
+| Mensaje | Sentido | Significado |
+| :-- | :-- | :-- |
+| `REVOCAR#<id>` (cifrado con la clave actual) | Central → Monitor | Central borra la clave y la WS queda fuera de servicio (`PARADA`) |
+
+- La conexión **no se cierra**. Central ignora lo que llegue de esa WS hasta que se autentique de nuevo.
+- El Monitor borra la clave, avisa al Engine y **no** se reautentica solo: espera a la opción "Autenticar" de su menú,
+  que envía `AUTH` por la misma conexión. Con el `AUTH_OK` la WS recupera el servicio con una clave nueva.
+- Si se cae la conexión por otro motivo (red, caída de Central), el Monitor sí se reautentica solo con su token.
+
+### 6.5 Menú del Monitor
+
+1. Registrarse en WM_Registry (alta; guarda el token en memoria o en un fichero local fuera de git).
+2. Autenticarse en WM_Central.
+3. Renovar token.
+4. Darse de baja en WM_Registry.
+
+## 7. Monitor ↔ Engine (local)
+
+Igual que en la Release 1, más:
+
+| Mensaje | Sentido | Significado |
+| :-- | :-- | :-- |
+| `CLAVE#<id>#<clave>` | Monitor → Engine | Clave para cifrar y descifrar |
+| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada o perdida: no puede operar |
+| `ERROR_CIFRADO#<id>` | Monitor → Engine | Central no entiende los mensajes: el Engine lo muestra |
+
+- El Engine cifra sus mensajes (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`…) y descifra las órdenes de Central.
+  El Monitor cifra los suyos (`ESTADO`) y reenvía los del Engine sin tocarlos.
+- Menú del Engine: opción nueva **"Alterar la clave"** (la cambia solo en el Engine), para probar el caso de la guía.
+  Otra opción la restaura.
+- La comunicación Monitor ↔ Engine es local (mismo PC) y va en claro.
+
+## 8. WM_FO ↔ Central (Kafka)
+
+Sin cambios, salvo la IP para la auditoría: cada mensaje lleva la cabecera de Kafka `ip` con la IP del equipo del operario
+(argumento `--ip`, porque dentro de Docker la IP detectada es la del contenedor). No se cifra.
+
+## 9. API_Central (David)
+
+HTTP en el puerto 8000. Responde JSON y permite CORS (la llama el navegador desde el Front).
+
+**Lectura** (sin clave, la web es pública):
+
+| Ruta | Devuelve |
+| :-- | :-- |
+| `GET /estaciones` | Lista: `id`, `ubicacion`, `estado`, `operario`, `caudal`, `volumen`, `registrada`, `token` (`VIGENTE`/`CADUCADO`/`SIN_TOKEN`), `clave` (`ACTIVA`/`REVOCADA`/`SIN_CLAVE`), `alerta_clima`, `incidencia` |
+| `GET /estaciones/{id}` | Lo mismo de una WS |
+| `GET /operarios` | `id`, `nombre` |
+| `GET /riegos?en_curso=1` | Riegos en curso (sin el filtro, el histórico): `id_estacion`, `operario`, `inicio`, `volumen` |
+| `GET /clima` | Por WS: `ciudad`, `temperatura`, `condicion`, `alerta`, `disponible`, `mensaje`, `actualizado` |
+| `GET /eventos?ultimos=50` | Últimos eventos de la auditoría (mensajes, errores y alertas para el Front) |
+
+Nunca devuelve tokens ni claves, solo su estado.
+
+**Escritura** (cabecera `X-API-Key` con `API_CENTRAL_KEY`; sin ella: `401`):
+
+| Ruta | Cuerpo | Respuesta |
+| :-- | :-- | :-- |
+| `PUT /clima/{id}` | `{"ciudad": "Alicante", "temperatura": 12.3, "condicion": "Rain", "alerta": true}` | `200` · `404` si la WS no existe |
+| `PUT /clima/{id}` (OpenWeather no responde) | `{"ciudad": "Alicante", "disponible": false, "mensaje": "..."}` | `200` |
+
+## 10. WM_W (Aitana)
+
+- Lee de un fichero `ciudades.txt` qué ciudad corresponde a cada WS (`WS_01=Alicante`), y se puede cambiar desde su menú
+  sin reiniciar nada.
+- Cada 4 s consulta OpenWeather (`/data/2.5/weather?q=<ciudad>&units=metric`) y envía `PUT /clima/{id}` por cada WS.
+  Si dos WS comparten ciudad, una sola consulta. Plan gratuito: 60 llamadas/min, es decir, **4 ciudades distintas** como máximo.
+- Alerta si `temp < 0` o si llueve: `weather[0].main` es `Rain`, `Drizzle` o `Thunderstorm` (incluimos también `Snow`).
+- Si OpenWeather no responde: envía `disponible: false` y **no** cancela una alerta vigente.
+- Si API_Central no responde: lo muestra y reintenta en la siguiente vuelta.
+
+## 11. Parada por clima (David)
+
+Central consulta la tabla `clima` cada segundo y actúa **solo cuando cambia** `alerta`:
+
+- **Empieza la alerta:** si la WS no riega, pasa a `PARADA` y se le envía `BLOQUEAR`. Si riega, el riego termina con normalidad
+  (resumen al operario) y después pasa a `PARADA`. *Pendiente de confirmar con el profesor si se espera a que termine solo
+  o Central le manda `FIN_RIEGO`.*
+- **Termina la alerta:** la WS vuelve a `DISPONIBLE` (`ACTIVAR`), salvo que siga bloqueada por otro motivo
+  (bloqueo manual desde Central o clave revocada).
+- La alerta está en la BD: si Central se reinicia, la sigue aplicando.
+
+## 12. Front (Aitana)
+
+- Página web que pide los datos a API_Central cada 2 s (sin acceso directo a la BD). Varias pestañas a la vez sin problema.
+- Muestra: estaciones con su color de estado, registro, activación, token, clave y localización; riegos en curso;
+  clima y alertas de WM_W; operarios; mensajes y errores (`/eventos`).
+- Si API_Central no responde, lo muestra ("API_Central no disponible") y sigue reintentando.
+
+## 13. Mensajes de error comunes
+
+Visibles en Central y Front: "Imposible conectar con WS X. Mensajes no comprensibles.", "WS X no disponible. WS fuera de servicio.",
+"Imposible acceder al clima. Conexión con OpenWeather no disponible."
+
+Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no responde.", "Mensajes con WM_Central no comprensibles."
+
+## 14. Pendiente de acordar
+
+1. Fernet o AES-256-GCM (apartado 6.2).
+2. Con alerta de clima y riego en curso: ¿esperar a que acabe solo o mandarle parar? (preguntar al profesor).
+3. Formato de `ciudades.txt` (apartado 10).
