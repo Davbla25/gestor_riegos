@@ -1,3 +1,5 @@
+import socket
+
 #########################################################################
 # Variables de control
 #########################################################################
@@ -8,6 +10,31 @@ NACK = b'\x15' #Acuse de recibido negativo
 STX = b'\x02' #Inicio trama de datos
 ETX = b'\x03' #Fin trama de datos
 EOT = b'\x04' #Cierre de la comunicación
+
+########################################################################
+
+
+#########################################################################
+# Detección de conexiones muertas
+#########################################################################
+
+#Si el otro extremo desaparece sin cerrar el socket (se corta la red, se apaga el equipo...) no llega ningún aviso.
+#Con el keepalive de TCP, cuando la conexión lleva KEEPALIVE_INACTIVIDAD segundos sin tráfico el sistema operativo
+#envía una sonda cada KEEPALIVE_INTERVALO segundos, y si fallan KEEPALIVE_SONDAS seguidas da la conexión por perdida:
+#la siguiente lectura del socket lanza un OSError, que tratamos igual que un cierre normal (unos 20 segundos en total)
+KEEPALIVE_INACTIVIDAD = 10
+KEEPALIVE_INTERVALO = 3
+KEEPALIVE_SONDAS = 3
+
+def activar_keepalive(conexion):
+    conexion.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    #En Linux la opción de inactividad se llama TCP_KEEPIDLE y en macOS TCP_KEEPALIVE
+    inactividad = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+    for opcion, valor in ((inactividad, KEEPALIVE_INACTIVIDAD),
+                          (getattr(socket, "TCP_KEEPINTVL", None), KEEPALIVE_INTERVALO),
+                          (getattr(socket, "TCP_KEEPCNT", None), KEEPALIVE_SONDAS)):
+        if opcion is not None:
+            conexion.setsockopt(socket.IPPROTO_TCP, opcion, valor)
 
 ########################################################################
 

@@ -140,6 +140,8 @@ def manejar_hilo(conexion, direccion):
     try:
         #vamos a establecer un tiempo limite de espera de un segundo y medio
         conexion.settimeout(1.5)
+        #para enterarnos si la estación desaparece sin cerrar el socket (corte de red, equipo apagado...)
+        common.protocol.activar_keepalive(conexion)
         # Leemos el primer mensaje para el saludo inicial
         trama_inicial = common.protocol.leer_trama(conexion)
 
@@ -176,13 +178,14 @@ def manejar_hilo(conexion, direccion):
                 tratar_mensaje_estacion(mensaje_recibido, direccion, conexion, buzon_salida)
             #Manejamos las posibles excepciones que salten
             except socket.timeout:
-                # Si han pasado más de 5 segundos sin recibir NADA, la damos por muerta
+                #no ha llegado nada en este intervalo: seguimos esperando (si la estación ha muerto lo detecta el keepalive)
                 pass
             except (ValueError, IndexError) as e:
                 print(f"[ERROR DE PROTOCOLO] {e}")
                 conexion.send(common.protocol.NACK)
             except OSError as e:
-                #cubre ConnectionResetError, BrokenPipeError, ConnectionAbortedError y EstacionInalcanzable
+                #cubre ConnectionResetError, BrokenPipeError, ConnectionAbortedError, EstacionInalcanzable
+                #y la conexión muerta que detecta el keepalive
                 print(f"[CONEXIÓN PERDIDA] {e}")
                 break
             except Exception as e:
