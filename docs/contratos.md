@@ -108,9 +108,10 @@ Todos la crean con `CREATE TABLE IF NOT EXISTS` y el mismo esquema.
 | `descripcion` | TEXT | Detalle y parámetros. **Nunca tokens ni claves.** |
 
 Acciones: `AUTENTICACION`, `REVOCACION`, `CAMBIO_ESTADO`, `FUGA`, `BLOQUEO`, `ACTIVACION`, `RIEGO_INICIO`, `RIEGO_FIN`,
-`ALERTA_CLIMA`, `FIN_ALERTA_CLIMA`, `ERROR_CIFRADO`, `ERROR`. Además de la tabla, Central escribe cada evento como una línea JSON en `auditoria.log`.
+`ALERTA_CLIMA`, `FIN_ALERTA_CLIMA`, `BAJA`, `ERROR_CIFRADO`, `ERROR`. Además de la tabla, Central escribe cada evento como una línea JSON en `auditoria.log`.
 
 `estaciones`, `operarios` y `riegos` siguen como en la Release 1 (las escribe Central).
+Nuevos motivos de cierre de un riego: `REVOCACION` y `BAJA`.
 
 ## 5. WM_Registry (Aitana)
 
@@ -134,6 +135,13 @@ Debe poder usarse desde Postman: se subirá la colección exportada a `docs/`.
 **Toda la conexión va dentro de TLS** (`ssl` de Python, con el certificado de la nube). Dentro, las tramas de siempre:
 `ENQ`/`ACK` y después `<STX>datos<ETX><LRC>`.
 
+### 6.0 Conexiones muertas
+
+Central y Monitor activan el keepalive de TCP con `common.protocol.activar_keepalive(socket)`.
+Si el otro extremo desaparece sin cerrar el socket (corte de red, equipo apagado), la conexión se da por perdida
+en unos 20 s y se trata como un cierre normal: Central marca la WS `DESCONECTADA` y el Monitor se reconecta.
+Funciona igual con TLS, porque actúa por debajo.
+
 ### 6.1 Autenticación (sustituye al `REGISTRO` de la Release 1)
 
 Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los protege el TLS).
@@ -153,7 +161,6 @@ Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los pro
 - Algoritmo: **Fernet** (librería `cryptography`): AES-128-CBC + HMAC-SHA256.
   Cifrado autenticado: el mensaje no se puede leer y cualquier cambio, o una clave distinta, se detecta (`InvalidToken`).
   El resultado ya es texto en base64, así que nunca contiene el byte `ETX`.
-- *Pendiente de confirmar: Aitana proponía AES-256-GCM. Ambos valen; Fernet necesita menos código (gestiona el IV y la base64).*
 - Un único módulo común, `common/cifrado.py`, con `generar_clave()`, `cifrar(clave, texto)` y `descifrar(clave, texto)`.
   `descifrar` lanza una excepción propia si la clave no corresponde.
 - Tras `AUTH_OK`, **todas** las tramas de datos llevan el mensaje cifrado en los dos sentidos: `<STX>cifrado<ETX><LRC>`.
@@ -178,12 +185,39 @@ Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los pro
 | :-- | :-- | :-- |
 | `REVOCAR#<id>` (cifrado con la clave actual) | Central → Monitor | Central borra la clave y la WS queda fuera de servicio (`PARADA`) |
 
+- Si estaba regando, Central cierra el riego (motivo `REVOCACION`) y avisa al operario; el Engine cierra la válvula al recibir `SIN_CLAVE`.
 - La conexión **no se cierra**. Central ignora lo que llegue de esa WS hasta que se autentique de nuevo.
 - El Monitor borra la clave, avisa al Engine y **no** se reautentica solo: espera a la opción "Autenticar" de su menú,
   que envía `AUTH` por la misma conexión. Con el `AUTH_OK` la WS recupera el servicio con una clave nueva.
 - Si se cae la conexión por otro motivo (red, caída de Central), el Monitor sí se reautentica solo con su token.
 
-### 6.5 Menú del Monitor
+### 6.5 Latido
+
+| Mensaje | Sentido | Significado |
+| :-- | :-- | :-- |
+| `LATIDO#<id>` (cifrado) | Engine → (Monitor) → Central | Cada 5 s, siempre que el Engine tenga clave |
+
+- Sirve para detectar una clave alterada aunque la WS no esté regando (si no, el Engine no envía nada en reposo).
+- Si Central lo descifra, solo lo acusa con `ACK`. Si no, responde `ERROR_CIFRADO` (apartado 6.3).
+  El siguiente latido correcto da la incidencia por resuelta, así que la recuperación se ve en 5 s como mucho.
+- Una clave alterada en Central también se detecta: Central no podrá descifrar el latido y avisará.
+- No se muestra por consola ni se audita cada latido: solo los cambios (incidencia y recuperación).
+- No se usa para detectar caídas: de eso se encarga el keepalive de TCP (apartado 6.0).
+
+### 6.6 Baja de una WS conectada
+
+| Mensaje | Sentido | Significado |
+| :-- | :-- | :-- |
+| `BAJA#<id>` (cifrado) | Central → Monitor | La WS ya no está en el Registry: Central la desconecta |
+
+- Central revisa `credenciales` cada segundo (en la misma vuelta que la tabla `clima`). Si una WS conectada ya no aparece:
+  1. Si regaba, cierra el riego (motivo `BAJA`) y avisa al operario.
+  2. Envía `BAJA#<id>`, borra su clave y la quita de `estaciones` (el histórico de `riegos` se conserva). Lo audita.
+  3. Cierra la conexión.
+- El Monitor muestra "Estación dada de baja en el sistema", envía `SIN_CLAVE` al Engine y **no** se reconecta solo.
+- Un token que caduca con la WS conectada **no** la desconecta: el token solo se comprueba al autenticarse.
+
+### 6.7 Menú del Monitor
 
 1. Registrarse en WM_Registry (alta; guarda el token en memoria o en un fichero local fuera de git).
 2. Autenticarse en WM_Central.
@@ -197,10 +231,10 @@ Igual que en la Release 1, más:
 | Mensaje | Sentido | Significado |
 | :-- | :-- | :-- |
 | `CLAVE#<id>#<clave>` | Monitor → Engine | Clave para cifrar y descifrar |
-| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada o perdida: no puede operar |
+| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada, baja o conexión perdida: cierra la válvula si regaba y no opera |
 | `ERROR_CIFRADO#<id>` | Monitor → Engine | Central no entiende los mensajes: el Engine lo muestra |
 
-- El Engine cifra sus mensajes (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`…) y descifra las órdenes de Central.
+- El Engine cifra sus mensajes (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`, `LATIDO`…) y descifra las órdenes de Central.
   El Monitor cifra los suyos (`ESTADO`) y reenvía los del Engine sin tocarlos.
 - Menú del Engine: opción nueva **"Alterar la clave"** (la cambia solo en el Engine), para probar el caso de la guía.
   Otra opción la restaura.
@@ -272,6 +306,5 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 
 ## 14. Pendiente de acordar
 
-1. Fernet o AES-256-GCM (apartado 6.2).
-2. Con alerta de clima y riego en curso: ¿esperar a que acabe solo o mandarle parar? (preguntar al profesor).
-3. Formato de `ciudades.txt` (apartado 10).
+1. Con alerta de clima y riego en curso: ¿esperar a que acabe solo o mandarle parar? (preguntar al profesor).
+2. Formato de `ciudades.txt` (apartado 10).
