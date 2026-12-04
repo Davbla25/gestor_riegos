@@ -157,6 +157,8 @@ def WM_WS_M(args):
                     cliente.close()
                 cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 cliente.settimeout(5.0) 
+                #para detectar una Central que desaparece sin cerrar el socket
+                common.protocol.activar_keepalive(cliente)
                 try:
                     cliente.connect((IP_CENTRAL, PUERTO_CENTRAL))
                     cliente.send(common.protocol.ENQ)
