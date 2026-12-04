@@ -24,6 +24,13 @@ def iniciar_bd():
     estado TEXT CHECK( estado IN ('DISPONIBLE', 'SOLICITADA', 'FUGA', 'PARADA', 'REGANDO', 'DESCONECTADA')))''' )
     #El estado solo puede estar en determinados valores indicados en la documentación
 
+    #El bloqueo se guarda aparte del estado: el estado cambia al desconectarse o al haber una fuga, pero la orden de
+    #bloqueo de la central sigue vigente hasta que la propia central la levante.
+    #Si la tabla es de una versión anterior no tiene la columna, así que la añadimos
+    cursor.execute("PRAGMA table_info(estaciones)")
+    if "bloqueo_manual" not in [columna[1] for columna in cursor.fetchall()]:
+        cursor.execute("ALTER TABLE estaciones ADD COLUMN bloqueo_manual INTEGER NOT NULL DEFAULT 0")
+
     cursor.execute('''CREATE TABLE IF NOT EXISTS operarios
         (id TEXT PRIMARY KEY ,
         nombre TEXT )''' )
@@ -63,8 +70,12 @@ def registrar_estacion(id_estacion, ubicacion):
     conexion = sqlite3.connect(ruta_bd)
     cursor = conexion.cursor()
     #insertamos la estación, si existe simplemente modificamos los datos
-    cursor.execute("INSERT OR REPLACE INTO  estaciones (id, ubicacion, estado) VALUES (?, ?, ?)",
-                   (id_estacion, ubicacion, 'DISPONIBLE'))
+    #(no usamos REPLACE porque borra la fila entera y se perdería el bloqueo)
+    cursor.execute("""INSERT INTO estaciones (id, ubicacion, estado) VALUES (?, ?, 'DISPONIBLE')
+                   ON CONFLICT(id) DO UPDATE SET ubicacion = excluded.ubicacion, operario_actual = NULL,
+                   caudal = NULL, volumen = NULL,
+                   estado = CASE WHEN bloqueo_manual = 1 THEN 'PARADA' ELSE 'DISPONIBLE' END""",
+                   (id_estacion, ubicacion))
     #cerramos conexión
     cursor.close()
     conexion.commit()
@@ -158,21 +169,48 @@ def cerrar_riego(id_estacion, motivo, volumen_final=None):
     return {"operario": operario, "volumen": volumen or 0, "duracion": fin - inicio, "motivo": motivo}
  
 def corregir_volumen_ultimo_riego(id_estacion, volumen):
-    #Para el FIN_RIEGO tardío de una estación que se recupera: si el volumen que informa es mayor que el que
-    #teníamos guardado en su último riego (ya cerrado), lo corregimos. Devuelve True si se ha actualizado
     conexion = sqlite3.connect(ruta_bd)
     cursor = conexion.cursor()
-    cursor.execute("SELECT id, volumen FROM riegos WHERE id_estacion = ? ORDER BY id DESC LIMIT 1", (id_estacion,))
+    cursor.execute("SELECT id, volumen, operario, inicio, fin, motivo_fin FROM riegos WHERE id_estacion = ? ORDER BY id DESC LIMIT 1", (id_estacion,))
     fila = cursor.fetchone()
-    corregido = False
-    if fila is not None and volumen > (fila[1] or 0):
-        cursor.execute("UPDATE riegos SET volumen = ? WHERE id = ?", (volumen, fila[0]))
-        corregido = True
+    resumen = None
+    if fila is not None:
+        id_riego, vol_ant, operario, inicio, fin, motivo = fila
+        vol_final = vol_ant
+        # Actualizamos solo si hay un volumen mayor
+        if volumen is not None and volumen > (vol_ant or 0):
+            cursor.execute("UPDATE riegos SET volumen = ? WHERE id = ?", (volumen, id_riego))
+            vol_final = volumen
+        
+        duracion = (fin if fin else time.time()) - inicio
+        resumen = {"operario": operario, "volumen": vol_final, "duracion": duracion, "motivo": motivo}
+        
     cursor.close()
     conexion.commit()
     conexion.close()
-    return corregido
- 
+    return resumen
+
+def recuperar_estado_riego(id_estacion, volumen_actual):
+    #Reabre el último riego de la estación si de verdad es el que sigue en marcha. Devuelve True si lo ha reabierto
+    conexion = sqlite3.connect(ruta_bd)
+    cursor = conexion.cursor()
+    # Buscamos el último riego registrado de esta estación
+    cursor.execute("SELECT id, operario, volumen, motivo_fin FROM riegos WHERE id_estacion = ? ORDER BY id DESC LIMIT 1", (id_estacion,))
+    fila = cursor.fetchone()
+    recuperado = False
+    #Solo se reabre si lo cortó una caída (no si terminó bien, por fuga o por bloqueo) y si el volumen acumulado
+    #no ha bajado: si ha bajado, la estación empezó de cero y es un riego distinto
+    if (fila and fila[3] in (MOTIVO_REINICIO, MOTIVO_DESCONEXION)
+            and volumen_actual is not None and volumen_actual >= (fila[2] or 0)):
+        id_riego, operario = fila[0], fila[1]
+        # Restauramos la sesión: le quitamos el fin para que siga abierto
+        cursor.execute("UPDATE riegos SET fin = NULL, motivo_fin = NULL WHERE id = ?", (id_riego,))
+        # Restauramos el estado de la estación a REGANDO y le devolvemos su operario original
+        cursor.execute("UPDATE estaciones SET estado = 'REGANDO', operario_actual = ? WHERE id = ?", (operario, id_estacion))
+        conexion.commit()
+        recuperado = True
+    conexion.close()
+    return recuperado
 
 #########################################################################
 # FUNCIONES DE OPERARIO
@@ -235,7 +273,15 @@ def obtener_estado(id_estacion):
 def bloquear_estacion(id_estacion):
     conexion = sqlite3.connect(ruta_bd)
     cursor = conexion.cursor()
-    cursor.execute("UPDATE estaciones SET  estado = 'PARADA', operario_actual = NULL WHERE id = ?", (id_estacion,))
+    cursor.execute("UPDATE estaciones SET  estado = 'PARADA', bloqueo_manual = 1, operario_actual = NULL WHERE id = ?", (id_estacion,))
+    cursor.close()
+    conexion.commit()
+    conexion.close()
+
+def desbloquear_estacion(id_estacion):
+    conexion = sqlite3.connect(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("UPDATE estaciones SET  estado = 'DISPONIBLE', bloqueo_manual = 0, caudal = 0, volumen = 0, operario_actual = NULL WHERE id = ?", (id_estacion,))
     cursor.close()
     conexion.commit()
     conexion.close()

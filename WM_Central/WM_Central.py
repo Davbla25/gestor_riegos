@@ -293,6 +293,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             id_estacion = argumentos[1]
             ubicacion = argumentos[2]
 
+            estado_previo = db_manager.obtener_estado(id_estacion)
             #comprobamos que la estación no está ya dada de alta para evitar duplicados
             if id_estacion in coleccion_buzones:
                 #comprobamos que no sea una estaión registrándose de nuevo
@@ -315,7 +316,17 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             coleccion_buzones[argumentos[1]] = buzon_salida
             if riego_previo and operario_previo:
                 notificar_operario(f"ERROR#{operario_previo}#La estación {id_estacion} se ha vuelto a registrar y ha interrumpido el riego. Regado: {texto_resumen(riego_previo)}.")
+            #si la central la había bloqueado, el registro la deja en PARADA en vez de DISPONIBLE
+            bloqueada = db_manager.obtener_estado(id_estacion) == "PARADA"
+            if estado_previo == "FUGA":
+                situacion = "sigue Fuera de Servicio" if bloqueada else "vuelve a estar DISPONIBLE"
+                notificar_operario(f"INFO#ALL#La avería en la estación {id_estacion} ha sido reparada y {situacion}.")
             comprobar_ack(conexion, "Estación correctamente dada de alta en el sistema", lista_pendientes)
+            if bloqueada:
+                #la estación puede haberse reiniciado y no recordar el bloqueo, así que se lo repetimos
+                print(f"[REGISTRO] La estación {id_estacion} sigue bloqueada: le reenviamos el bloqueo")
+                if not comprobar_ack(conexion, f"BLOQUEAR#{id_estacion}", lista_pendientes):
+                    raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
 
         #Este caso se da si se pide iniciar el riego desde la propia estación
         case "INICIAR_RIEGO":
@@ -363,7 +374,14 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                     notificar_operario(f"ERROR#{operario}#No se pudo iniciar el riego, motivo: {motivo}")
 
         case "METRICAS":
-            print(f"[MÉTRICAS] la estación: {argumentos[1]} tiene un caudal de:{argumentos[2]} y un volumen de {argumentos[3]}")
+            #Esto es por si recibimos métricas tras una caída
+            if db_manager.obtener_estado(argumentos[1]) in ("DISPONIBLE", "DESCONECTADA"):
+                print(f"[RECUPERACIÓN] La estación {argumentos[1]} emite métricas tras una caída. Restaurando riego...")
+                if not db_manager.recuperar_estado_riego(argumentos[1], volumen_del_mensaje(argumentos, 3)):
+                    #no hay ningún riego que continuar: la estación lo inició por su cuenta mientras no había conexión
+                    db_manager.cambiar_estado_riego(argumentos[1])
+                    db_manager.abrir_riego(argumentos[1], "ESTACION")
+
             #Guardamos en la BD para que no se pierdan
             db_manager.actualizar_metricas(argumentos[1], argumentos[2], argumentos[3])
             db_manager.actualizar_volumen_riego(argumentos[1], argumentos[3])
@@ -386,10 +404,13 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                     notificar_operario(f"INFO#{operario}#Riego finalizado con éxito. Resumen: {resumen}")
                 comprobar_ack(conexion, "Fin de riego correctamente anotado", lista_pendientes)
             else:
-                  #Puede ser el FIN_RIEGO de una estación que se recupera de una avería: el riego ya se cerró (fuga,
-                #bloqueo o desconexión) con la última métrica, y ahora la estación nos da el volumen final real
-                if volumen_final is not None and db_manager.corregir_volumen_ultimo_riego(argumentos[1], volumen_final):
-                    print(f"[FIN_RIEGO] la estación: {argumentos[1]} informa del volumen final de su último riego: {volumen_final} L (histórico corregido)")
+                #El riego ya estaba cerrado. Aquí NO se toca el estado: si la estación está en FUGA o PARADA debe seguir así
+                ultimo_riego = db_manager.corregir_volumen_ultimo_riego(argumentos[1], volumen_final)
+                #Solo avisamos al operario si el riego lo cortó una caída de la central (los demás cierres ya se le notificaron)
+                if estado == "DISPONIBLE" and ultimo_riego and ultimo_riego["motivo"] == db_manager.MOTIVO_REINICIO:
+                    print(f"[FIN_RIEGO] la estación {argumentos[1]} informa del final de un riego cortado por la caída de la central")
+                    if operario := ultimo_riego["operario"]:
+                        notificar_operario(f"INFO#{operario}#Riego finalizado (tras recuperación de la Central). Resumen: {texto_resumen(ultimo_riego)}")
                 else:
                     print(f"[FIN_RIEGO] la estación: {argumentos[1]} nos avisa de que acaba de regar, pero no está regando")
                 comprobar_ack(conexion, "La estación no se encuentra regando en estos momentos", lista_pendientes)
@@ -635,7 +656,7 @@ def activar(id_estacion, conexion):
         return pendientes
 
     if comprobar_ack(conexion, f"ACTIVAR#{id_estacion}", pendientes):
-        db_manager.cambiar_estado_disponible(id_estacion)
+        db_manager.desbloquear_estacion(id_estacion)
         print(f"[ACTIVAR] La estación {id_estacion} vuelve a estar disponible")
     else:
         print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
