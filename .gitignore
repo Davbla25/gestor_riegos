@@ -78,3 +78,7 @@ kafka_data/
 zookeeper_data/
 docker_data/
 data/
+
+# Ficheros auxiliares de SQLite en modo WAL
+*-wal
+*-shm

@@ -61,7 +61,10 @@ La clave privada solo está en el servidor. El certificado público (`.crt`) lo 
 ## 4. Base de datos compartida
 
 SQLite en modo WAL y con `timeout=10` al conectar, porque la usan tres procesos. Cada tabla tiene **un único dueño que escribe**.
-Todos la crean con `CREATE TABLE IF NOT EXISTS` y el mismo esquema.
+
+Todo está en `common/bd_compartida.py`, que deben usar los tres módulos:
+- `conectar()`: abre la BD de `DB_PATH` con WAL y `timeout`. **No usar `sqlite3.connect` directamente.**
+- `crear_tablas_compartidas(cursor)`: crea las cuatro tablas de abajo si no existen. El Registry la llama al arrancar.
 
 **`credenciales`** — escribe el Registry, lee Central.
 

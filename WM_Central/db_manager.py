@@ -1,6 +1,8 @@
-import sqlite3
 import time
-ruta_bd="water_management-db"
+from common import bd_compartida
+
+#Ruta de la base de datos (variable de entorno DB_PATH). La comparten WM_Central, WM_Registry y API_Central
+ruta_bd = bd_compartida.RUTA_BD
 
 MOTIVO_NORMAL = "NORMAL"                #fin de riego pedido desde la estación, un operario o CENTRAL
 MOTIVO_FUGA = "FUGA"                    #la estación ha detectado una fuga
@@ -11,7 +13,7 @@ MOTIVO_INTERRUMPIDO = "INTERRUMPIDO"    #la estación se registró de nuevo (o s
 
 def iniciar_bd():
     #Hacemos conexión con la base de datos, si no existe la creamos
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
 
     #Creamos la tabla de las estaciones, donde se guarda su id, ubicación y estado
@@ -30,6 +32,9 @@ def iniciar_bd():
     cursor.execute("PRAGMA table_info(estaciones)")
     if "bloqueo_manual" not in [columna[1] for columna in cursor.fetchall()]:
         cursor.execute("ALTER TABLE estaciones ADD COLUMN bloqueo_manual INTEGER NOT NULL DEFAULT 0")
+
+    #Tablas que compartimos con WM_Registry y API_Central (credenciales, claves, clima y auditoría)
+    bd_compartida.crear_tablas_compartidas(cursor)
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS operarios
         (id TEXT PRIMARY KEY ,
@@ -67,7 +72,7 @@ def iniciar_bd():
 
 def registrar_estacion(id_estacion, ubicacion):
     #Hacemos conexión con la base de datos, si no existe la creamos
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     #insertamos la estación, si existe simplemente modificamos los datos
     #(no usamos REPLACE porque borra la fila entera y se perdería el bloqueo)
@@ -83,7 +88,7 @@ def registrar_estacion(id_estacion, ubicacion):
     
 def listar_estaciones():
     # Consulta de solo lectura para el panel de control de la Central
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT id, ubicacion, estado, operario_actual, caudal, volumen FROM estaciones")
     filas = cursor.fetchall()
@@ -94,7 +99,7 @@ def listar_estaciones():
 # FUNCIONES DE MÉTRICAS
 #########################################################################
 def actualizar_metricas(id_estacion, caudal, volumen):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  caudal = ?, volumen = ? WHERE id = ?", (caudal, volumen, id_estacion))
     cursor.close()
@@ -102,7 +107,7 @@ def actualizar_metricas(id_estacion, caudal, volumen):
     conexion.close()
 
 def obtener_volumen(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT volumen FROM estaciones WHERE id = ?", (id_estacion,))
     resultado = cursor.fetchone()
@@ -115,7 +120,7 @@ def obtener_volumen(id_estacion):
 #########################################################################
 def abrir_riego(id_estacion, operario):
     #Registra el inicio de un riego. Una estación solo puede tener un riego abierto a la vez
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     ahora = time.time()
     #red de seguridad: si por cualquier motivo quedó un riego abierto, lo cerramos antes de abrir el nuevo
@@ -133,7 +138,7 @@ def actualizar_volumen_riego(id_estacion, volumen):
         volumen = float(volumen)
     except (TypeError, ValueError):
         return
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE riegos SET volumen = ?, actualizado = ? WHERE id_estacion = ? AND fin IS NULL",
                    (volumen, time.time(), id_estacion))
@@ -144,7 +149,7 @@ def actualizar_volumen_riego(id_estacion, volumen):
 def cerrar_riego(id_estacion, motivo, volumen_final=None):
     #Cierra el riego abierto de la estación. Devuelve un diccionario con el resumen, o None si no había ninguno abierto
     #(así se puede llamar desde varios sitios sin miedo a cerrar dos veces)
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT id, operario, inicio, volumen FROM riegos WHERE id_estacion = ? AND fin IS NULL", (id_estacion,))
     fila = cursor.fetchone()
@@ -169,7 +174,7 @@ def cerrar_riego(id_estacion, motivo, volumen_final=None):
     return {"operario": operario, "volumen": volumen or 0, "duracion": fin - inicio, "motivo": motivo}
  
 def corregir_volumen_ultimo_riego(id_estacion, volumen):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT id, volumen, operario, inicio, fin, motivo_fin FROM riegos WHERE id_estacion = ? ORDER BY id DESC LIMIT 1", (id_estacion,))
     fila = cursor.fetchone()
@@ -192,7 +197,7 @@ def corregir_volumen_ultimo_riego(id_estacion, volumen):
 
 def recuperar_estado_riego(id_estacion, volumen_actual):
     #Reabre el último riego de la estación si de verdad es el que sigue en marcha. Devuelve True si lo ha reabierto
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     # Buscamos el último riego registrado de esta estación
     cursor.execute("SELECT id, operario, volumen, motivo_fin FROM riegos WHERE id_estacion = ? ORDER BY id DESC LIMIT 1", (id_estacion,))
@@ -217,7 +222,7 @@ def recuperar_estado_riego(id_estacion, volumen_actual):
 #########################################################################
 def registrar_operario(id_operario, ubicacion):
      #Hacemos conexión con la base de datos, si no existe la creamos
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     #insertamos el operario, si existe simplemente modificamos los datos
     cursor.execute("INSERT OR REPLACE INTO  operarios (id, nombre) VALUES (?, ?)",
@@ -228,7 +233,7 @@ def registrar_operario(id_operario, ubicacion):
     conexion.close()   
 
 def existe_operario(id_operario):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT id FROM operarios WHERE id=  ?", (id_operario,))
     resultado = cursor.fetchone()
@@ -238,7 +243,7 @@ def existe_operario(id_operario):
 
 def asignar_operario(id_estacion, id_operario):
     #Guarda el operario en la BD cuando mandamos la petición de riego
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET operario_actual = ?, caudal = 0, volumen = 0, estado = 'SOLICITADA' WHERE id = ?", (id_operario, id_estacion))
     conexion.commit()
@@ -246,7 +251,7 @@ def asignar_operario(id_estacion, id_operario):
 
 def obtener_operario(id_estacion):
     #Lee quién es el operario actual de una estación para poder notificarle por Kafka
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT operario_actual FROM estaciones WHERE id = ?", (id_estacion,))
     resultado = cursor.fetchone()
@@ -259,7 +264,7 @@ def obtener_operario(id_estacion):
 # FUNCIONES DE CAMBIO DE ESTADO
 #########################################################################
 def obtener_estado(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("SELECT estado FROM estaciones WHERE id = ?", (id_estacion,))
     resultado = cursor.fetchone()
@@ -271,7 +276,7 @@ def obtener_estado(id_estacion):
         return None
 
 def bloquear_estacion(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  estado = 'PARADA', bloqueo_manual = 1, operario_actual = NULL WHERE id = ?", (id_estacion,))
     cursor.close()
@@ -279,7 +284,7 @@ def bloquear_estacion(id_estacion):
     conexion.close()
 
 def desbloquear_estacion(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  estado = 'DISPONIBLE', bloqueo_manual = 0, caudal = 0, volumen = 0, operario_actual = NULL WHERE id = ?", (id_estacion,))
     cursor.close()
@@ -287,7 +292,7 @@ def desbloquear_estacion(id_estacion):
     conexion.close()
 
 def cambiar_estado_riego(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET estado = 'REGANDO' WHERE id = ?", (id_estacion, ))
     cursor.close()
@@ -295,7 +300,7 @@ def cambiar_estado_riego(id_estacion):
     conexion.close()
 
 def cambiar_estado_desconectada(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  estado = 'DESCONECTADA', operario_actual = NULL, caudal = 0, volumen = 0 WHERE id = ?", (id_estacion,))
     cursor.close()
@@ -303,7 +308,7 @@ def cambiar_estado_desconectada(id_estacion):
     conexion.close()
 
 def cambiar_estado_disponible(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  estado = 'DISPONIBLE', caudal = 0, volumen = 0, operario_actual = NULL WHERE id = ?", (id_estacion,))
     cursor.close()
@@ -311,7 +316,7 @@ def cambiar_estado_disponible(id_estacion):
     conexion.close()
 
 def cambiar_estado_fuga(id_estacion):
-    conexion = sqlite3.connect(ruta_bd)
+    conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  estado = 'FUGA', operario_actual = NULL WHERE id = ?", (id_estacion,))
     cursor.close()
