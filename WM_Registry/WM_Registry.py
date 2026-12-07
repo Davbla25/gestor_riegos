@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 from datetime import datetime
 from flask import Flask, request
+from common import bd_compartida
 
 # Códigos de colores ANSI para la consola
 VERDE = "\033[92m"
@@ -23,7 +24,7 @@ RESET = "\033[0m"
 #########################################################################
 # Configuración
 #########################################################################
-DB_PATH = os.environ.get("DB_PATH", "water_management-db")
+#la ruta de la BD (DB_PATH) la lee common/bd_compartida.py
 API_KEY = os.environ.get("REGISTRY_API_KEY")
 TOKEN_HORAS = float(os.environ.get("TOKEN_HORAS", "24"))
 PUERTO = int(os.environ.get("REGISTRY_PORT", "8443"))
@@ -37,25 +38,20 @@ app = Flask(__name__)
 #########################################################################
 # Base de datos
 #########################################################################
+#La BD la usan a la vez Central, Registry y API_Central. Para que todos se conecten igual (modo WAL y espera
+#si otro proceso está escribiendo) y usen el mismo esquema, todo pasa por common/bd_compartida.py
 def conectar():
-    #La BD la usan a la vez Central, Registry y API_Central. timeout=10: si otro proceso está escribiendo,
-    #esperamos hasta 10 s en vez de fallar al momento
-    conexion = sqlite3.connect(DB_PATH, timeout=10)
-    #WAL permite que unos lean mientras otro escribe
-    conexion.execute("PRAGMA journal_mode=WAL")
-    return conexion
+    return bd_compartida.conectar()
 
 
 def iniciar_bd():
-    #Mismo esquema que en docs/contratos.md: si la tabla ya la creó Central, no se toca
-    with conectar() as conexion:
-        conexion.execute('''CREATE TABLE IF NOT EXISTS credenciales
-            (id_estacion TEXT PRIMARY KEY,
-            ubicacion TEXT,
-            hash_token TEXT,
-            caduca REAL,
-            alta REAL)''')
-    conexion.close()
+    #Crea las tablas compartidas si no existen (si ya las creó Central, no se tocan)
+    conexion = conectar()
+    try:
+        with conexion:
+            bd_compartida.crear_tablas_compartidas(conexion.cursor())
+    finally:
+        conexion.close()
 
 
 #########################################################################
@@ -210,7 +206,7 @@ if __name__ == "__main__":
         if not os.path.isfile(fichero):
             sys.exit(f"{ROJO}[ERROR] No se encuentra {fichero}: indica CERT_FILE y KEY_FILE{RESET}")
     iniciar_bd()
-    print(f"{VERDE}[INFO] WM_Registry escuchando por HTTPS en el puerto {PUERTO} (BD: {DB_PATH}){RESET}")
+    print(f"{VERDE}[INFO] WM_Registry escuchando por HTTPS en el puerto {PUERTO} (BD: {bd_compartida.RUTA_BD}){RESET}")
     #0.0.0.0: acepta conexiones de otros equipos (y desde fuera del contenedor), no solo de este
     #ssl_context: Flask cifra con TLS usando el certificado y la clave privada -> HTTPS
     app.run(host="0.0.0.0", port=PUERTO, ssl_context=(CERT_FILE, KEY_FILE))
