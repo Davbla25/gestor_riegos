@@ -82,3 +82,6 @@ data/
 # Ficheros auxiliares de SQLite en modo WAL
 *-wal
 *-shm
+
+# Log de auditoría (se genera al ejecutar)
+auditoria.log

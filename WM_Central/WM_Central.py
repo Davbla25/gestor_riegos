@@ -2,6 +2,7 @@ import sys
 import socket
 import threading
 import common.protocol
+from common import auditoria
 import db_manager
 from kafka import KafkaConsumer, KafkaProducer
 import queue
@@ -28,6 +29,16 @@ productor_respuestas = None
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
 class EstacionInalcanzable(ConnectionError):
     pass
+#########################################################################
+# Auditoría
+#########################################################################
+#Guarda un evento en la auditoría. direccion es la tupla (ip, puerto) del socket, o None si la orden sale de la Central.
+#Usamos la misma BD que db_manager para que los eventos estén junto al resto de datos
+def auditar(quien, direccion, accion, resultado, descripcion):
+    ip = direccion[0] if direccion else None
+    auditoria.registrar_evento(quien, ip, accion, resultado, descripcion, ruta_bd=db_manager.ruta_bd)
+
+
 #########################################################################
 # Utilidades para los resúmenes de riego
 #########################################################################
@@ -216,6 +227,7 @@ def manejar_hilo(conexion, direccion):
                 riego = db_manager.cerrar_riego(id_estacion_actual, db_manager.MOTIVO_DESCONEXION)
                 db_manager.cambiar_estado_desconectada(id_estacion_actual)
                 coleccion_buzones.pop(id_estacion_actual, None)
+                auditar(id_estacion_actual, direccion, "CAMBIO_ESTADO", "ERROR", "Conexión perdida: pasa a DESCONECTADA")
                 if operario:
                     detalle = f" Regado hasta el corte: {texto_resumen(riego)}." if riego else ""
                     notificar_operario(f"ERROR#{operario}#Se ha perdido la conexión física con la estación {id_estacion_actual}.{detalle}")
@@ -284,6 +296,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                         print(f"[EMERGENCIA] ¡La estación {argumentos[1]} no ha confirmado el cierre de la válvula!")
 
                 print(f"[ALERTA] la estación {argumentos[1]} ha detectado una fuga")
+                auditar(argumentos[1], direccion, "FUGA", "ERROR", f"Fuga detectada (estado previo: {estado_previo})")
                 #Avisamos al operario al que le hemos cortado el riego y lanzamos la alerta general
                 if operario_afectado:
                     detalle = f" Regado hasta el corte: {texto_resumen(riego)}." if riego else ""
@@ -303,6 +316,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 if buzon_salida == coleccion_buzones[id_estacion] : pass
                 else:
                     print(f"[ALERTA] Intento de registro duplicado. La estación {id_estacion} ya está conectada.")
+                    auditar(id_estacion, direccion, "ERROR", "ERROR", "Registro rechazado: ya hay una estación conectada con ese ID")
                     # Avisamos a la estación intrusa
                     comprobar_ack(conexion, "ERROR#ID de estación ya en uso", lista_pendientes)
                     # Levantamos un error de red para forzar a manejar_hilo a cerrar este socket intruso
@@ -315,6 +329,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
  
             db_manager.registrar_estacion(id_estacion, ubicacion)
             print(f"[REGISTRO]: anotada la estación {id_estacion} en {ubicacion}")
+            auditar(id_estacion, direccion, "CAMBIO_ESTADO", "OK", f"Registrada en {ubicacion}: pasa a {db_manager.obtener_estado(id_estacion)}")
             #Nos guardamos la cola en un diccionario para después poder acceder a ella desde Kafka y el menú
             coleccion_buzones[argumentos[1]] = buzon_salida
             if riego_previo and operario_previo:
@@ -339,6 +354,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 db_manager.cambiar_estado_riego(argumentos[1])
                 #registramos el riego (no hay operario: lo ha iniciado la propia estación)
                 db_manager.abrir_riego(argumentos[1], "ESTACION")
+                auditar(argumentos[1], direccion, "RIEGO_INICIO", "OK", "Riego iniciado desde la propia estación")
                 if not comprobar_ack(conexion, "Inicio de riego correctamente anotado", lista_pendientes):
                     print(f"[ERROR DE CONEXIÓN] La estación {argumentos[1]} no responde")
 
@@ -359,6 +375,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                  #registramos el inicio del riego
                 db_manager.abrir_riego(argumentos[1], operario)
                 print(f"[RIEGO AUTORIZADO] la estación {argumentos[1]} ha iniciado con éxito")
+                auditar(argumentos[1], direccion, "RIEGO_INICIO", "OK", f"Riego iniciado a petición de {operario}")
                 if operario:
                     notificar_operario(f"INFO#{operario}#Riego iniciado con éxito")
 
@@ -373,6 +390,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 operario = db_manager.obtener_operario(id_est)
                 db_manager.cambiar_estado_disponible(id_est)
                 print(f"[RIEGO DENEGADO] la estación {id_est} deniega por el motivo: {motivo}")
+                auditar(id_est, direccion, "RIEGO_INICIO", "ERROR", f"Riego denegado por la estación: {motivo}")
                 if operario:
                     notificar_operario(f"ERROR#{operario}#No se pudo iniciar el riego, motivo: {motivo}")
 
@@ -384,6 +402,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                     #no hay ningún riego que continuar: la estación lo inició por su cuenta mientras no había conexión
                     db_manager.cambiar_estado_riego(argumentos[1])
                     db_manager.abrir_riego(argumentos[1], "ESTACION")
+                auditar(argumentos[1], direccion, "RIEGO_INICIO", "OK", "Riego recuperado tras una caída")
 
             #Guardamos en la BD para que no se pierdan
             db_manager.actualizar_metricas(argumentos[1], argumentos[2], argumentos[3])
@@ -403,6 +422,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 resumen = texto_resumen(riego) if riego else f"{db_manager.obtener_volumen(argumentos[1])} Litros consumidos"
                 print(f"[FIN_RIEGO] la estación: {argumentos[1]} nos avisa de que acaba de regar. Resumen: {resumen}")
                 db_manager.cambiar_estado_disponible(argumentos[1])
+                auditar(argumentos[1], direccion, "RIEGO_FIN", "OK", f"Riego finalizado. {resumen}")
                 if operario:
                     notificar_operario(f"INFO#{operario}#Riego finalizado con éxito. Resumen: {resumen}")
                 comprobar_ack(conexion, "Fin de riego correctamente anotado", lista_pendientes)
@@ -640,6 +660,8 @@ def bloquear(id_estacion, conexion):
         #cerramos el riego (si lo había) guardando lo regado hasta el bloqueo
         riego = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_BLOQUEO)
         print(f"[BLOQUEO] La estación {id_estacion} está fuera de servicio")
+        detalle = f" Riego cortado: {texto_resumen(riego)}." if riego else ""
+        auditar("CENTRAL", None, "BLOQUEO", "OK", f"Estación {id_estacion} fuera de servicio.{detalle}")
         if estado == "REGANDO" and operario:
             detalle = f" Regado: {texto_resumen(riego)}." if riego else ""
             notificar_operario(f"ERROR#{operario}#Riego interrumpido por CENTRAL (estación fuera de servicio).{detalle}")
@@ -661,6 +683,7 @@ def activar(id_estacion, conexion):
     if comprobar_ack(conexion, f"ACTIVAR#{id_estacion}", pendientes):
         db_manager.desbloquear_estacion(id_estacion)
         print(f"[ACTIVAR] La estación {id_estacion} vuelve a estar disponible")
+        auditar("CENTRAL", None, "ACTIVACION", "OK", f"Estación {id_estacion} vuelve a estar DISPONIBLE")
     else:
         print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
         raise EstacionInalcanzable(f"La estación {id_estacion} no acusó ACTIVAR")
