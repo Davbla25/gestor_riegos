@@ -90,6 +90,18 @@ services:
     volumes:
       - datos_compartidos:/data
 
+  front:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: WM_Front/dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      # Nombre del servicio de API_Central dentro de la red del compose. El navegador solo habla con el Front
+      API_CENTRAL_URL: http://api_central:8000
+    # Sin depends_on: si API_Central no está, el Front arranca igual y la página lo muestra
+
 volumes:
   # Se borra en cada despliegue (deploy.yml hace "down -v"): cada despliegue empieza con la BD vacía.
   # Un reinicio o una caída de un contenedor sí la conserva
