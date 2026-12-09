@@ -29,6 +29,10 @@ services:
       retries: 10
       start_period: 20s
 
+  # Central, el Registry y API_Central son contenedores separados (si uno cae, los otros siguen) que comparten
+  # la misma BD SQLite en el volumen datos_compartidos (/data). Las tablas las crea el primero que arranca.
+  # Los certificados están en ./certs del servidor (scripts/generar_certificado.sh) y se montan de solo lectura:
+  # la clave privada nunca entra en una imagen ni en git. Las claves de las APIs salen del fichero .env del servidor.
   central:
     restart: unless-stopped
     stdin_open: true
@@ -38,16 +42,55 @@ services:
       dockerfile: WM_Central/dockerfile
     ports:
       - "8080:8080"
-    # La BD (SQLite) se crea en el directorio de trabajo. Lo movemos a /data, que es un volumen con nombre,
-    # para que sobreviva a los despliegues. El código sigue en /app/wm_central (viene en la imagen).
     working_dir: /data
     entrypoint: ["python", "-u", "/app/WM_Central/WM_Central.py"]
     command: ["8080", "kafka:19092"]
+    environment:
+      DB_PATH: /data/water_management-db
+      AUDIT_LOG: /data/auditoria_central.log
+      TLS_CERT: /certs/central.crt
+      TLS_KEY: /certs/central.key
     volumes:
-      - central_data:/data
+      - datos_compartidos:/data
+      - ./certs:/certs:ro
     depends_on:
       kafka:
         condition: service_healthy
 
+  registry:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: WM_Registry/dockerfile
+    ports:
+      - "8443:8443"
+    environment:
+      # ":?" hace que docker compose se niegue a arrancar (con este mensaje) si falta la variable en el .env
+      REGISTRY_API_KEY: ${REGISTRY_API_KEY:?Falta REGISTRY_API_KEY en el fichero .env}
+      TOKEN_HORAS: ${TOKEN_HORAS:-24}
+      DB_PATH: /data/water_management-db
+      CERT_FILE: /certs/central.crt
+      KEY_FILE: /certs/central.key
+    volumes:
+      - datos_compartidos:/data
+      - ./certs:/certs:ro
+
+  api_central:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: API_Central/dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      API_CENTRAL_KEY: ${API_CENTRAL_KEY:?Falta API_CENTRAL_KEY en el fichero .env}
+      DB_PATH: /data/water_management-db
+      # Cada proceso escribe su propio fichero de log (la tabla auditoria de la BD es una sola)
+      AUDIT_LOG: /data/auditoria_api.log
+    volumes:
+      - datos_compartidos:/data
+
 volumes:
-  central_data:
+  # Se borra en cada despliegue (deploy.yml hace "down -v"): cada despliegue empieza con la BD vacía.
+  # Un reinicio o una caída de un contenedor sí la conserva
+  datos_compartidos:

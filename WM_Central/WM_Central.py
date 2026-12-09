@@ -43,6 +43,8 @@ sesiones = {}
 INTERVALO_VIGILANCIA = 1
 #Estaciones a las que ya se ha mandado la orden de baja, para no repetirla mientras su hilo la ejecuta
 bajas_en_curso = set()
+#Lo mismo para las órdenes del clima: id de la estación -> orden encolada (PARAR_CLIMA, ACTIVAR_CLIMA o FIN_CLIMA)
+clima_en_curso = {}
 
 
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
@@ -164,8 +166,11 @@ def iniciar_kafka(ip_kafka):
                 #el try va DENTRO del bucle: un mensaje defectuoso no debe parar la escucha de los siguientes
                 try:
                     texto_recibido = mensaje.value.decode('utf-8')
+                    #El FO manda la IP de su equipo en la cabecera "ip" (por Kafka no sabemos de dónde viene el mensaje).
+                    #Las cabeceras son una lista de parejas (nombre, bytes). Solo se usa para la auditoría
+                    ip_operario = dict(mensaje.headers or []).get("ip", b"").decode('utf-8', errors="replace") or None
                     print(f"[KAFKA] Petición recibida: {texto_recibido}")
-                    tratar_mensaje_operario(texto_recibido)
+                    tratar_mensaje_operario(texto_recibido, ip_operario)
                 except Exception as e:
                     print(f"[ERROR KAFKA] No se pudo tratar el mensaje {mensaje.value!r}: {e}")
         except Exception as e:
@@ -381,6 +386,12 @@ def despachar_orden(orden, direccion, conexion, buzon):
         pendientes = revocar(id_est, conexion)
     elif accion == "BAJA":
         pendientes = dar_de_baja(id_est, conexion)
+    elif accion == "PARAR_CLIMA":
+        pendientes = parar_por_clima(id_est, conexion)
+    elif accion == "ACTIVAR_CLIMA":
+        pendientes = activar_por_clima(id_est, conexion)
+    elif accion == "FIN_CLIMA":
+        pendientes = fin_riego_por_clima(id_est, conexion)
     else:
         print(f"[ORDEN DESCONOCIDA] {orden}")
         return
@@ -643,7 +654,12 @@ def dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista
             raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
 
 
-def tratar_mensaje_operario(mensaje):
+#Guarda en la auditoría una petición de un operario, con la IP que el FO manda en la cabecera de Kafka
+def auditar_operario(id_operario, ip, resultado, descripcion):
+    auditar(id_operario, (ip, None) if ip else None, "PETICION_OPERARIO", resultado, descripcion)
+
+
+def tratar_mensaje_operario(mensaje, ip=None):
     #separamos la información, que viene marcada entre #
     argumentos = mensaje.split('#')
     #Guardamos el comando que nos ha llegado
@@ -663,29 +679,36 @@ def tratar_mensaje_operario(mensaje):
             if not db_manager.existe_operario(argumentos[1]):
                 print(f"[PETICION DE RIEGO] El operario {argumentos[1]}, no está dado de alta, debes hacerlo antes de hacer peticiones")
                 notificar_operario(f"ERROR#{argumentos[1]}#no está dado de alta, debes hacerlo antes de hacer peticiones")
+                auditar_operario(argumentos[1], ip, "ERROR", f"Pide iniciar el riego en {argumentos[2]}: operario no dado de alta")
             else:
                 if argumentos[2] in coleccion_buzones:
                     buzon = coleccion_buzones[argumentos[2]]
                     buzon.put(argumentos)
+                    auditar_operario(argumentos[1], ip, "OK", f"Pide iniciar el riego en {argumentos[2]}")
                 else:
                     notificar_operario(f"ERROR#{argumentos[1]}#La estación {argumentos[2]} no está online en estos momentos")
+                    auditar_operario(argumentos[1], ip, "ERROR", f"Pide iniciar el riego en {argumentos[2]}: estación no conectada")
 
         case "PETICION_PARADA":
             #primero comprobamos que el operario esté dado de alta
             if not db_manager.existe_operario(argumentos[1]):
                 print(f"[PETICION DE PARADA] El operario {argumentos[1]}, no está dado de alta, debes hacerlo antes de hacer peticiones")
                 notificar_operario(f"ERROR#{argumentos[1]}#no está dado de alta, debes hacerlo antes de hacer peticiones")
+                auditar_operario(argumentos[1], ip, "ERROR", f"Pide detener el riego en {argumentos[2]}: operario no dado de alta")
             else:
                 if argumentos[2] in coleccion_buzones:
                     buzon = coleccion_buzones[argumentos[2]]
                     buzon.put(argumentos)
+                    auditar_operario(argumentos[1], ip, "OK", f"Pide detener el riego en {argumentos[2]}")
                 else:
                     notificar_operario(f"ERROR#{argumentos[1]}#La estación {argumentos[2]} no está online en estos momentos")
+                    auditar_operario(argumentos[1], ip, "ERROR", f"Pide detener el riego en {argumentos[2]}: estación no conectada")
 
         case "REGISTRO_FO":
             db_manager.registrar_operario(argumentos[1], argumentos[2])
             print(f"[ALTA DE OPERARIO] El operario: {argumentos[1]} se ha dado de alta con el nombre: {argumentos[2]} ")
             notificar_operario(f"INFO#{argumentos[1]}#Se ha dado de alta con el nombre: {argumentos[2]} ")
+            auditar_operario(argumentos[1], ip, "OK", f"Alta de operario con el nombre {argumentos[2]}")
 
         case "LISTAR_ESTACIONES":
             # 1. Comprobamos que el operario esté dado de alta
@@ -708,6 +731,7 @@ def tratar_mensaje_operario(mensaje):
         case _:
             print(f"[ERROR DE MENSAJE] el mensaje: {mensaje} enviado por: {argumentos[1]}, no sigue la convención especificada")
             notificar_operario(f"ERROR#{argumentos[1]}#El mensaje: {mensaje} enviado por: {argumentos[1]}, no sigue la convención especificada")
+            auditar_operario(argumentos[1], ip, "ERROR", f"Petición desconocida: {accion}")
 
 
 #función que vamos a usar para comprobar que el mensaje se ha enviado correctamente
@@ -845,6 +869,14 @@ def fin_riego(id_estacion, conexion, id_operario=None):
 def bloquear(id_estacion, conexion):
     pendientes = []
     estado = db_manager.obtener_estado(id_estacion)
+    # Si ya está parada (por el clima, por ejemplo) no hace falta avisar a la estación: solo anotamos el bloqueo
+    # manual, para que siga parada cuando acabe la alerta. No miramos la alerta: puede acabar justo mientras
+    # esta orden espera en el buzón, y el bloqueo pedido desde el menú debe respetarse igualmente
+    if estado == "PARADA":
+        db_manager.bloquear_estacion(id_estacion)
+        print(f"[BLOQUEO] La estación {id_estacion} ya estaba parada: queda bloqueada hasta que la actives desde el menú")
+        auditar("CENTRAL", None, "BLOQUEO", "OK", f"Estación {id_estacion} bloqueada (ya estaba parada)")
+        return pendientes
     # Solo tiene sentido bloquear una estación operativa
     if estado not in ("DISPONIBLE", "REGANDO"):
         print(f"[BLOQUEO] {id_estacion} está en {estado}, no se puede bloquear")
@@ -876,6 +908,10 @@ def activar(id_estacion, conexion):
     # Solo se activa una estación bloqueada
     if db_manager.obtener_estado(id_estacion) != "PARADA":
         print(f"[ACTIVAR] La estación {id_estacion} no está bloqueada")
+        return pendientes
+    # Mientras dure la alerta de clima no puede regar: la activará Central sola cuando acabe
+    if db_manager.hay_alerta_clima(id_estacion):
+        print(f"[ACTIVAR] La estación {id_estacion} sigue con alerta de clima: se activará sola cuando acabe")
         return pendientes
     # Una estación con la clave revocada solo vuelve al servicio autenticándose de nuevo desde su menú
     sesion = sesiones.get(conexion)
@@ -925,6 +961,67 @@ def revocar(id_estacion, conexion):
     return pendientes
 
 
+#########################################################################
+# Parada por clima
+#########################################################################
+#Se ejecutan en el hilo de la estación (las encola comprobar_clima). Volvemos a mirar la situación porque desde
+#que se encoló la orden puede haber cambiado (un operario ha pedido riego, la central la ha bloqueado...)
+def parar_por_clima(id_estacion, conexion):
+    pendientes = []
+    clima_en_curso.pop(id_estacion, None)
+    if db_manager.obtener_estado(id_estacion) != "DISPONIBLE" or not db_manager.hay_alerta_clima(id_estacion):
+        return pendientes
+    if comprobar_ack(conexion, f"BLOQUEAR#{id_estacion}", pendientes):
+        #PARADA sin marcar bloqueo_manual: así sabremos que la paró el clima y que podemos activarla al acabar
+        db_manager.poner_fuera_de_servicio(id_estacion)
+        print(f"{AMARILLO}[CLIMA] La estación {id_estacion} queda fuera de servicio por alerta de clima{RESET}")
+        auditar("CENTRAL", None, "BLOQUEO", "OK", f"Estación {id_estacion} fuera de servicio por alerta de clima")
+        notificar_operario(f"INFO#ALL#La estación {id_estacion} queda fuera de servicio por alerta de clima.")
+    else:
+        print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
+        raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
+    return pendientes
+
+
+def activar_por_clima(id_estacion, conexion):
+    pendientes = []
+    clima_en_curso.pop(id_estacion, None)
+    situacion = next((x for x in db_manager.situacion_clima() if x["id"] == id_estacion), None)
+    if (not situacion or situacion["estado"] != "PARADA" or situacion["alerta"]
+            or situacion["bloqueo_manual"] or situacion["revocada"]):
+        return pendientes
+    if comprobar_ack(conexion, f"ACTIVAR#{id_estacion}", pendientes):
+        db_manager.cambiar_estado_disponible(id_estacion)
+        print(f"{VERDE}[CLIMA] Fin de la alerta: la estación {id_estacion} vuelve a estar disponible{RESET}")
+        auditar("CENTRAL", None, "ACTIVACION", "OK", f"Estación {id_estacion} vuelve a estar DISPONIBLE: fin de la alerta de clima")
+        notificar_operario(f"INFO#ALL#Fin de la alerta de clima: la estación {id_estacion} vuelve a estar disponible.")
+    else:
+        print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
+        raise EstacionInalcanzable(f"La estación {id_estacion} no acusó ACTIVAR")
+    return pendientes
+
+
+def fin_riego_por_clima(id_estacion, conexion):
+    #El riego termina con normalidad: le pedimos FIN_RIEGO y, cuando la estación conteste con su FIN_RIEGO, el riego
+    #se cierra como NORMAL y el operario recibe su resumen (case "FIN_RIEGO" de tratar_mensaje_estacion).
+    #En la siguiente vuelta la estación ya está DISPONIBLE con alerta, y comprobar_clima la para.
+    #No la quitamos de clima_en_curso: hasta que deje de regar no hay que repetirle la orden (ver comprobar_clima)
+    pendientes = []
+    if db_manager.obtener_estado(id_estacion) != "REGANDO" or not db_manager.hay_alerta_clima(id_estacion):
+        clima_en_curso.pop(id_estacion, None)
+        return pendientes
+    operario = db_manager.obtener_operario(id_estacion)
+    if comprobar_ack(conexion, f"FIN_RIEGO#{id_estacion}", pendientes):
+        print(f"{AMARILLO}[CLIMA] Alerta de clima en la estación {id_estacion}: se finaliza su riego{RESET}")
+        auditar("CENTRAL", None, "RIEGO_FIN", "OK", f"Se pide a la estación {id_estacion} terminar el riego por alerta de clima")
+        if operario:
+            notificar_operario(f"INFO#{operario}#Alerta de clima en la estación {id_estacion}: se finaliza el riego.")
+    else:
+        print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
+        raise EstacionInalcanzable(f"La estación {id_estacion} no acusó FIN_RIEGO")
+    return pendientes
+
+
 #Se ejecuta en el hilo de la estación cuando el Registry la ha dado de baja estando conectada
 def dar_de_baja(id_estacion, conexion):
     pendientes = []
@@ -960,6 +1057,7 @@ def vigilar_bd():
     while True:
         try:
             comprobar_bajas()
+            comprobar_clima()
         except Exception as e:
             #un fallo puntual (BD ocupada...) no debe parar la vigilancia
             print(f"[ERROR INTERNO] Vigilancia de la BD: {type(e).__name__}: {e}")
@@ -980,6 +1078,35 @@ def comprobar_bajas():
             db_manager.borrar_estacion(id_estacion)
             print(f"[BAJA] La estación {id_estacion} (no conectada) se ha dado de baja en el Registry: se borra")
             auditar("CENTRAL", None, "BAJA", "OK", f"Estación {id_estacion} dada de baja en el Registry (no estaba conectada): borrada")
+
+
+def comprobar_clima():
+    #No recordamos qué estaciones paró el clima: lo deducimos cada vez de la BD. Así, si Central se reinicia,
+    #en la primera vuelta vuelve a dejar cada estación como le toca según la alerta vigente
+    for estacion in db_manager.situacion_clima():
+        id_estacion = estacion["id"]
+        buzon = coleccion_buzones.get(id_estacion)
+        if not buzon:
+            #no conectada: cuando se autentique, registrar_estacion ya tendrá en cuenta la alerta
+            clima_en_curso.pop(id_estacion, None)
+            continue
+        if clima_en_curso.get(id_estacion) == "FIN_CLIMA" and estacion["estado"] != "REGANDO":
+            #ya ha terminado el riego que le mandamos acabar: podemos darle la orden siguiente
+            clima_en_curso.pop(id_estacion, None)
+        if id_estacion in clima_en_curso:
+            continue
+        if estacion["alerta"] and estacion["estado"] == "DISPONIBLE":
+            orden = "PARAR_CLIMA"
+        elif estacion["alerta"] and estacion["estado"] == "REGANDO":
+            orden = "FIN_CLIMA"
+        elif (not estacion["alerta"] and estacion["estado"] == "PARADA"
+              and not estacion["bloqueo_manual"] and not estacion["revocada"]):
+            #parada sin bloqueo manual ni clave revocada: solo la pudo parar el clima
+            orden = "ACTIVAR_CLIMA"
+        else:
+            continue
+        clima_en_curso[id_estacion] = orden
+        buzon.put((orden, "CENTRAL", id_estacion))
 
 
 #########################################################################

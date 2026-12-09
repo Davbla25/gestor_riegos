@@ -4,6 +4,7 @@
 
 #Los tres módulos son procesos (contenedores) distintos que usan el mismo fichero SQLite, montado en un volumen.
 #Todos deben conectarse con conectar() y crear las tablas con crear_tablas_compartidas(), para usar el mismo esquema.
+#Las crea el primero que arranca, sea cual sea: ninguno depende de que otro haya arrancado antes.
 #Cada tabla tiene un único módulo que escribe en ella (ver docs/contratos.md); los demás solo leen.
 import os
 import sqlite3
@@ -60,3 +61,41 @@ def crear_tablas_compartidas(cursor):
         accion TEXT NOT NULL,
         resultado TEXT NOT NULL,
         descripcion TEXT)''')
+
+    #Estaciones conocidas por Central y su estado. Escribe: WM_Central. Lee: API_Central
+    #El bloqueo se guarda aparte del estado: el estado cambia al desconectarse o al haber una fuga, pero la orden de
+    #bloqueo de la central sigue vigente hasta que la propia central la levante
+    cursor.execute('''CREATE TABLE IF NOT EXISTS estaciones
+        (id TEXT PRIMARY KEY,
+        ubicacion TEXT,
+        operario_actual TEXT,
+        caudal TEXT,
+        volumen REAL,
+        estado TEXT CHECK( estado IN ('DISPONIBLE', 'SOLICITADA', 'FUGA', 'PARADA', 'REGANDO', 'DESCONECTADA')),
+        bloqueo_manual INTEGER NOT NULL DEFAULT 0)''')
+    #Si la tabla es de una versión anterior no tiene la columna bloqueo_manual, así que la añadimos
+    cursor.execute("PRAGMA table_info(estaciones)")
+    if "bloqueo_manual" not in [columna[1] for columna in cursor.fetchall()]:
+        try:
+            cursor.execute("ALTER TABLE estaciones ADD COLUMN bloqueo_manual INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            #otro proceso la ha añadido justo a la vez ("duplicate column")
+            pass
+
+    #Operarios dados de alta. Escribe: WM_Central. Lee: API_Central
+    cursor.execute('''CREATE TABLE IF NOT EXISTS operarios
+        (id TEXT PRIMARY KEY,
+        nombre TEXT)''')
+
+    #Registro permanente de cada riego. Escribe: WM_Central. Lee: API_Central
+    #Un riego está ABIERTO mientras su columna fin está vacía (NULL). inicio y fin son horas (time.time()).
+    #actualizado guarda la hora de la última métrica: si la central cae con un riego abierto, es la mejor hora de fin que conocemos
+    cursor.execute('''CREATE TABLE IF NOT EXISTS riegos
+        (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id_estacion TEXT NOT NULL,
+        operario TEXT,
+        inicio REAL NOT NULL,
+        actualizado REAL NOT NULL,
+        fin REAL,
+        volumen REAL DEFAULT 0,
+        motivo_fin TEXT)''')

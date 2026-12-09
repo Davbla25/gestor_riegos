@@ -1,0 +1,20 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Dependencias primero, para aprovechar la caché de capas
+COPY API_Central/requirements.txt ./API_Central/
+RUN pip install --no-cache-dir -r API_Central/requirements.txt
+
+# Solo el código: así un .env que haya en la carpeta nunca acaba dentro de la imagen
+COPY common/ ./common/
+COPY API_Central/API_Central.py ./API_Central/
+
+WORKDIR /app/API_Central
+
+# Para que "from common import bd_compartida" funcione desde /app
+ENV PYTHONPATH=/app
+
+# La API key y la ruta de la BD llegan por variables de entorno (API_CENTRAL_KEY, DB_PATH)
+EXPOSE 8000
+ENTRYPOINT ["python", "-u", "API_Central.py"]

@@ -15,5 +15,19 @@ jobs:
           script: |
             cd gestor_riegos
             git pull origin main
+            # Antes de apagar nada comprobamos que el servidor tiene lo que no está en git:
+            # si falta algo, el sistema que ya funciona se queda como está y el despliegue falla con el motivo
+            for fichero in certs/central.crt certs/central.key .env; do
+              if [ ! -f "$fichero" ]; then
+                echo "[ERROR] Falta $fichero en el servidor: no se despliega (ver docs/despliegue.md)"
+                exit 1
+              fi
+            done
+            # Comprueba el compose y que el .env tiene todas las claves obligatorias
+            if ! docker compose config --quiet; then
+              echo "[ERROR] docker-compose.yml o .env incorrectos: no se despliega (ver docs/despliegue.md)"
+              exit 1
+            fi
             docker compose down -v
             docker compose up -d --build
+            docker compose ps
