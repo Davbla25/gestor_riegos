@@ -52,6 +52,17 @@ docker compose config --quiet
 Opcional: el volumen de la versión anterior (`central_data`) ya no se usa. Se puede borrar con
 `docker volume ls` y `docker volume rm <nombre>_central_data`.
 
+**Espacio en disco.** Cada despliegue construye cinco imágenes. El despliegue borra las imágenes huérfanas y la caché de
+construcción, y no apaga nada si quedan menos de 1,5 GB libres. Para ver el espacio y liberarlo a mano (no borra volúmenes):
+
+```bash
+df -h /
+docker system df
+docker system prune -a -f
+```
+
+Con un disco de 8 GB va justo: conviene ampliarlo a 20 GB (EC2 → Volumes → Modify volume; en Ubuntu se aplica al reiniciar).
+
 ## 2. Preparar los PC del laboratorio
 
 - Copiar el certificado **público** del servidor a `certs/central.crt` de cada PC (el `.crt`, nunca el `.key`):

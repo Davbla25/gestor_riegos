@@ -28,6 +28,19 @@ jobs:
               echo "[ERROR] docker-compose.yml o .env incorrectos: no se despliega (ver docs/despliegue.md)"
               exit 1
             fi
+            # El disco de la instancia es pequeño: borramos las imágenes huérfanas de despliegues anteriores y la caché
+            # de construcción (no tocan nada de lo que está en marcha) y comprobamos que queda sitio antes de apagar
+            docker image prune -f
+            docker builder prune -f
+            libre=$(df -Pm / | awk 'NR==2 {print $4}')
+            if [ "$libre" -lt 1500 ]; then
+              echo "[ERROR] Solo quedan ${libre} MB libres en el disco: no se despliega (ver docs/despliegue.md)"
+              exit 1
+            fi
             docker compose down -v
-            docker compose up -d --build
+            # Si falla la construcción o el arranque, el despliegue tiene que salir como fallido en GitHub
+            if ! docker compose up -d --build; then
+              echo "[ERROR] No se ha podido construir o arrancar el sistema"
+              exit 1
+            fi
             docker compose ps
