@@ -33,6 +33,12 @@ RUTA_CLAVE_TLS = os.environ.get("TLS_KEY", "certs/central.key")
 #Contexto TLS con el que se protegen las conexiones de las estaciones (None solo si se arranca con SIN_TLS=1)
 contexto_tls = None
 
+#Sesión de cada conexión autenticada, usando el propio socket como índice. Así cada hilo encuentra los datos de
+#su estación sin tener que pasarlos de función en función. Se borra al cerrarse la conexión. Cada sesión guarda:
+#  id: estación autenticada   clave: su clave de cifrado   direccion: (ip, puerto)
+#  incidencia: True mientras no nos entendemos con la estación por la clave (ERROR_CIFRADO)
+sesiones = {}
+
 
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
@@ -49,6 +55,51 @@ def crear_contexto_tls():
     contexto.minimum_version = ssl.TLSVersion.TLSv1_2
     contexto.load_cert_chain(RUTA_CERTIFICADO, RUTA_CLAVE_TLS)
     return contexto
+
+
+#########################################################################
+# Cifrado de los mensajes con las estaciones
+#########################################################################
+def va_en_claro(mensaje):
+    #Mensajes que nunca se cifran (docs/contratos.md, apartados 6.1 y 6.3): los de la autenticación, porque se
+    #envían antes de tener clave, y ERROR_CIFRADO, porque se envía justo cuando la clave no sirve
+    return mensaje.startswith(("AUTH#", "AUTH_OK#", "AUTH_KO#", "ERROR_CIFRADO#"))
+
+
+def cifrar_mensaje(conexion, mensaje):
+    #Si la estación ya está autenticada, ciframos con su clave. Si no (o es un mensaje que va en claro), se envía tal cual
+    sesion = sesiones.get(conexion)
+    if sesion and not va_en_claro(mensaje):
+        return cifrado.cifrar(sesion["clave"], mensaje)
+    return mensaje
+
+
+def descifrar_mensaje(conexion, mensaje):
+    #Lo contrario: si la estación está autenticada, desciframos con su clave.
+    #Si no se puede (clave distinta o mensaje alterado) cifrado.descifrar lanza ClaveIncorrecta
+    sesion = sesiones.get(conexion)
+    if sesion and not va_en_claro(mensaje):
+        mensaje = cifrado.descifrar(sesion["clave"], mensaje)
+        #se ha descifrado bien: si había una incidencia con la clave, ya está resuelta
+        cerrar_incidencia_cifrado(conexion)
+    return mensaje
+
+
+def abrir_incidencia_cifrado(conexion, motivo):
+    #Solo se muestra y se audita el cambio: si la incidencia ya estaba abierta no repetimos el aviso en cada mensaje
+    sesion = sesiones.get(conexion)
+    if sesion and not sesion["incidencia"]:
+        sesion["incidencia"] = True
+        print(f"{ROJO}[CIFRADO] Imposible conectar con WS {sesion['id']}. Mensajes no comprensibles ({motivo}){RESET}")
+        auditar(sesion["id"], sesion["direccion"], "ERROR_CIFRADO", "ERROR", f"Mensajes no comprensibles: {motivo}")
+
+
+def cerrar_incidencia_cifrado(conexion):
+    sesion = sesiones.get(conexion)
+    if sesion and sesion["incidencia"]:
+        sesion["incidencia"] = False
+        print(f"{VERDE}[CIFRADO] Comunicación con WS {sesion['id']} recuperada: la clave vuelve a coincidir{RESET}")
+        auditar(sesion["id"], sesion["direccion"], "ERROR_CIFRADO", "OK", "Comunicación recuperada: la clave vuelve a coincidir")
 
 
 #########################################################################
@@ -224,14 +275,19 @@ def manejar_hilo(conexion, direccion):
                 # si recibimos un ACK o NACK suelto, no hacemos nada
                 if trama_recibida in (common.protocol.ACK, common.protocol.NACK):
                     continue
-                #desempaquetamos la trama, devolvemos ACK y pasamos a analizar el mensaje
+                #desempaquetamos la trama y devolvemos ACK: la trama ha llegado bien aunque luego la clave no sirva
                 mensaje_recibido = common.protocol.desempaquetar(trama_recibida)
+                conexion.send(common.protocol.ACK)
+                #si la estación está autenticada, el mensaje viene cifrado con su clave
+                mensaje_recibido = descifrar_mensaje(conexion, mensaje_recibido)
                 if mensaje_recibido.startswith("AUTH#"):
                     #el token es secreto: no se muestra por consola
                     print(f"[MENSAJE de {direccion}]: AUTH#{mensaje_recibido.split('#')[1]}#***")
+                elif mensaje_recibido.startswith("LATIDO#"):
+                    #llega cada 5 s: no lo mostramos para no llenar la consola
+                    pass
                 else:
                     print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
-                conexion.send(common.protocol.ACK)
                 #guardamos el id de la estación si manda registro o autenticación
                 if mensaje_recibido.startswith(("REGISTRO#", "AUTH#")):
                     argumentos = mensaje_recibido.split('#')
@@ -241,6 +297,8 @@ def manejar_hilo(conexion, direccion):
             except socket.timeout:
                 #no ha llegado nada en este intervalo: seguimos esperando (si la estación ha muerto lo detecta el keepalive)
                 pass
+            except cifrado.ClaveIncorrecta:
+                mensaje_no_comprensible(direccion, conexion, buzon_salida)
             except (ValueError, IndexError) as e:
                 print(f"[ERROR DE PROTOCOLO] {e}")
                 conexion.send(common.protocol.NACK)
@@ -282,6 +340,7 @@ def manejar_hilo(conexion, direccion):
                     detalle = f" Regado hasta el corte: {texto_resumen(riego)}." if riego else ""
                     notificar_operario(f"ERROR#{operario}#Se ha perdido la conexión física con la estación {id_estacion_actual}.{detalle}")
         finally:
+            sesiones.pop(conexion, None)
             conexion.close()
 
 
@@ -309,7 +368,21 @@ def procesar_pendientes(pendientes, direccion, conexion, buzon):
             conexion.send(common.protocol.NACK)
             continue
         conexion.send(common.protocol.ACK)
+        try:
+            mensaje = descifrar_mensaje(conexion, mensaje)
+        except cifrado.ClaveIncorrecta:
+            mensaje_no_comprensible(direccion, conexion, buzon)
+            continue
         tratar_mensaje_estacion(mensaje, direccion, conexion, buzon)
+
+
+def mensaje_no_comprensible(direccion, conexion, buzon):
+    #Ha llegado una trama correcta, pero no se puede descifrar con la clave de la estación.
+    #Se lo decimos con ERROR_CIFRADO (va en claro, ver va_en_claro) cada vez, para que la estación también lo muestre
+    abrir_incidencia_cifrado(conexion, "Central no puede descifrar los mensajes de la estación")
+    pendientes = []
+    comprobar_ack(conexion, f"ERROR_CIFRADO#{sesiones[conexion]['id']}", pendientes)
+    procesar_pendientes(pendientes, direccion, conexion, buzon)
 
 
 #########################################################################
@@ -323,7 +396,25 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
     #lista para guardar posibles tramas que se pierden al esperar un ACK
     lista_pendientes = []
 
+    #Una estación autenticada solo puede hablar de sí misma: el id del mensaje debe ser el de su sesión.
+    #(AUTH se deja pasar: es la propia autenticación y ya comprueba el id con el token)
+    sesion = sesiones.get(conexion)
+    if sesion and accion != "AUTH" and (len(argumentos) < 2 or argumentos[1] != sesion["id"]):
+        print(f"{ROJO}[SEGURIDAD] Mensaje de {sesion['id']} rechazado: habla en nombre de otra estación ({mensaje}){RESET}")
+        auditar(sesion["id"], direccion, "ERROR", "ERROR", f"Mensaje {accion} rechazado: el id no es el de la estación autenticada")
+        comprobar_ack(conexion, "ERROR#El id del mensaje no corresponde a la estación autenticada", lista_pendientes)
+        procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
+        return
+
     match accion:
+        #Latido del Engine cada 5 s. Si ha llegado hasta aquí es que se ha descifrado bien (ya se ha acusado con ACK)
+        case "LATIDO":
+            pass
+
+        #La estación no puede descifrar lo que le manda Central
+        case "ERROR_CIFRADO":
+            abrir_incidencia_cifrado(conexion, "la estación no puede descifrar los mensajes de Central")
+
         case "ESTADO":
             if argumentos[2] == "FUGA":
                 #solo avisamos de la fuga si es la primera vez
@@ -393,6 +484,10 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             #clave nueva en cada autenticación: si alguien tuviera la anterior, ya no le sirve
             clave = cifrado.generar_clave()
             db_manager.guardar_clave(id_estacion, clave)
+            #si había una incidencia con la clave anterior, la clave nueva la resuelve
+            cerrar_incidencia_cifrado(conexion)
+            #desde ahora todo lo que se envíe y reciba por esta conexión va cifrado con esta clave
+            sesiones[conexion] = {"id": id_estacion, "clave": clave, "direccion": direccion, "incidencia": False}
             print(f"[AUTENTICACIÓN] Estación {id_estacion} autenticada: le enviamos su clave de cifrado")
             auditar(id_estacion, direccion, "AUTENTICACION", "OK", "Token válido: clave de cifrado nueva entregada")
             dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
@@ -594,8 +689,8 @@ def tratar_mensaje_operario(mensaje):
 
 #función que vamos a usar para comprobar que el mensaje se ha enviado correctamente
 def comprobar_ack(conexion, mensaje, pendientes):
-    # convertimos el mensaje de string a byte
-    paquete = common.protocol.empaquetar(mensaje)
+    # ciframos el mensaje si la estación ya tiene clave y lo convertimos de string a byte
+    paquete = common.protocol.empaquetar(cifrar_mensaje(conexion, mensaje))
     #guardamos el timeout original del socket para restaurarlo al terminar
     timeout_original = conexion.gettimeout()
 

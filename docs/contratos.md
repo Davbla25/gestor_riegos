@@ -177,7 +177,7 @@ Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los pro
 - Tras `AUTH_OK`, **todas** las tramas de datos llevan el mensaje cifrado en los dos sentidos: `<STX>cifrado<ETX><LRC>`.
   El LRC se calcula sobre el texto cifrado. `ACK`, `NACK`, `ENQ` y `EOT` van en claro.
 - Por dentro, los mensajes son **los mismos de la Release 1** (`ESTADO`, `METRICAS`, `INICIAR_RIEGO`…).
-- El `<id>` de dentro del mensaje debe coincidir con el de la conexión autenticada; si no, Central lo rechaza y lo audita.
+- El `<id>` de dentro del mensaje debe coincidir con el de la conexión autenticada; si no, Central lo rechaza y lo audita, y responde (cifrado) `ERROR#El id del mensaje no corresponde a la estación autenticada`.
 
 ### 6.3 Errores de cifrado
 
