@@ -349,3 +349,11 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 5. **Un solo certificado para Registry y Central.** El Registry lo lee de `CERT_FILE`/`KEY_FILE` y el Monitor de `CA_CERT`
    (por defecto `certs/servidor.*`); Central de `TLS_CERT`/`TLS_KEY` (`certs/central.*`). Aitana cambia los valores por
    defecto del Registry y del Monitor a `certs/central.crt` y `certs/central.key`, los que crea `scripts/generar_certificado.sh`.
+   **Hecho (Aitana).**
+6. **API_Central falla si no existe la tabla `estaciones` (David).** La crea Central (`db_manager.iniciar_bd`), pero
+   API_Central consulta `estaciones` en `PUT /clima` y `GET /estaciones`. Con una BD nueva, si API_Central arranca antes
+   que Central (o Central está caída), todo responde `503` ("no such table: estaciones"). Propuesta: crear también
+   `estaciones` (y `operarios`, `riegos`) con `CREATE TABLE IF NOT EXISTS` al arrancar API_Central, o pasar su creación
+   a `bd_compartida.crear_tablas_compartidas`. Resiliencia: un componente caído no debe tumbar a los demás.
+7. **WM_W cancela la alerta de una WS que se quita del fichero de ciudades (Aitana).** Manda su última lectura buena
+   con `alerta: false` (API_Central solo cambia la alerta con una lectura completa). Probado con API_Central real.

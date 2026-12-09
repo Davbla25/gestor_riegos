@@ -164,11 +164,17 @@ def vigilar(args):
             if vigiladas.get(id_ws) != ciudad:
                 print(f"{AZUL}[CIUDADES] {id_ws} -> {ciudad}{RESET}")
         for id_ws in set(vigiladas) - set(ciudades):
-            #ya no vigilamos esta WS: le quitamos la alerta para que no se quede parada para siempre
-            print(f"{AZUL}[CIUDADES] {id_ws} ya no tiene ciudad: se cancela su alerta{RESET}")
-            notificar(args, id_ws, {"ciudad": "", "alerta": False, "disponible": False,
-                                    "mensaje": "WM_W ya no vigila esta estación"})
-            estado.pop(id_ws, None)
+            #ya no vigilamos esta WS: si tenía alerta se la quitamos, para que no se quede parada para siempre.
+            #API_Central solo cambia la alerta con una lectura completa (ciudad, temperatura, condicion, alerta):
+            #mandamos la última lectura buena que tuvimos, con la alerta apagada
+            anterior = estado.pop(id_ws, {})
+            ultimo = anterior.get("ultimo_clima")
+            if anterior.get("alerta") and ultimo:
+                print(f"{AZUL}[CIUDADES] {id_ws} ya no tiene ciudad: se cancela su alerta{RESET}")
+                notificar(args, id_ws, {"ciudad": anterior["ciudad"], "temperatura": ultimo["temperatura"],
+                                        "condicion": ultimo["condicion"], "alerta": False})
+            else:
+                print(f"{AZUL}[CIUDADES] {id_ws} ya no tiene ciudad: deja de vigilarse{RESET}")
         vigiladas = ciudades
 
         # --- Consulta a OpenWeather: una vez por ciudad, aunque la compartan varias WS ---
@@ -223,8 +229,10 @@ def vigilar(args):
             else:
                 error_central.pop(id_ws, None)
 
+            #ultimo_clima: la última lectura buena, aunque ahora OpenWeather falle (sirve para cancelar la alerta)
+            ultimo_clima = datos if datos else anterior.get("ultimo_clima")
             estado[id_ws] = {"ciudad": ciudad, "alerta": alerta, "clima": datos, "error": error,
-                             "error_api": error_api}
+                             "error_api": error_api, "ultimo_clima": ultimo_clima}
 
         #esperamos lo que falte hasta completar los 4 s (las consultas ya han gastado parte)
         time.sleep(max(0.0, INTERVALO - (time.monotonic() - inicio)))
