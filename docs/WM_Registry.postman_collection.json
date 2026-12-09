@@ -1,0 +1,403 @@
+{
+	"info": {
+		"_postman_id": "2307e18d-cd10-4046-8ed1-8cd52e5576df",
+		"name": "WM_Registry",
+		"description": "API REST de WM_Registry (alta, consulta, renovación de token y baja). Ejecutar en orden. La API key se pone en el Current value de la variable api_key.",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+		"_exporter_id": "60770233",
+		"_collection_link": "https://aitanalopez043-2084782.postman.co/workspace/Aitana-L%25C3%25B3pez-Lloret's-Workspace~423c4866-b8dc-4504-86e5-4779e2dad3be/collection/60770233-2307e18d-cd10-4046-8ed1-8cd52e5576df?action=share&source=collection_link&creator=60770233"
+	},
+	"item": [
+		{
+			"name": "1. Alta",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"exec": [
+							"pm.test(\"Alta correcta: 201\", () => pm.response.to.have.status(201));",
+							"pm.collectionVariables.set(\"token\", pm.response.json().token);"
+						],
+						"type": "text/javascript",
+						"packages": {},
+						"requests": {}
+					}
+				},
+				{
+					"listen": "prerequest",
+					"script": {
+						"exec": [
+							"pm.sendRequest({",
+							"    url: pm.collectionVariables.get(\"base_url\") + \"/estaciones/\" + pm.collectionVariables.get(\"id_ws\"),",
+							"    method: \"DELETE\",",
+							"    header: { \"X-API-Key\": pm.collectionVariables.get(\"api_key\") }",
+							"}, () => {});"
+						],
+						"type": "text/javascript",
+						"packages": {},
+						"requests": {}
+					}
+				}
+			],
+			"request": {
+				"method": "POST",
+				"header": [
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					}
+				],
+				"body": {
+					"mode": "raw",
+					"raw": "{\"id\": \"{{id_ws}}\", \"ubicacion\": \"Alicante\"}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{base_url}}/estaciones",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "2. Alta repetida",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"2. Alta repetida: 409\", () => pm.response.to.have.status(409));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "POST",
+				"header": [
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					}
+				],
+				"body": {
+					"mode": "raw",
+					"raw": "{\"id\": \"{{id_ws}}\", \"ubicacion\": \"Alicante\"}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{base_url}}/estaciones",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "3. Alta con #",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"3. Alta con #: 400\", () => pm.response.to.have.status(400));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "POST",
+				"header": [
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					}
+				],
+				"body": {
+					"mode": "raw",
+					"raw": "{\"id\": \"WS#9\", \"ubicacion\": \"Alicante\"}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{base_url}}/estaciones",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "4. Consultar",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"4. Consultar: 200\", () => pm.response.to.have.status(200));",
+							"pm.test(\"No devuelve el token\", () => pm.expect(pm.response.json()).to.not.have.property(\"token\"));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{base_url}}/estaciones/{{id_ws}}",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones",
+						"{{id_ws}}"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "5. No existe",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"5. No existe: 404\", () => pm.response.to.have.status(404));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{base_url}}/estaciones/WS_99",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones",
+						"WS_99"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "6. Renovar token",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"exec": [
+							"pm.test(\"Token renovado: 200\", () => pm.response.to.have.status(200));",
+							"const anterior = pm.collectionVariables.get(\"token\");",
+							"const nuevo = pm.response.json().token;",
+							"pm.test(\"El token ha cambiado\", () => pm.expect(nuevo).to.not.equal(anterior));",
+							"pm.collectionVariables.set(\"token\", nuevo);"
+						],
+						"type": "text/javascript",
+						"packages": {},
+						"requests": {}
+					}
+				}
+			],
+			"request": {
+				"method": "PUT",
+				"header": [],
+				"url": {
+					"raw": "{{base_url}}/estaciones/{{id_ws}}/token",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones",
+						"{{id_ws}}",
+						"token"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "7. Sin API key",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"7. Sin API key: 401\", () => pm.response.to.have.status(401));"
+						]
+					}
+				}
+			],
+			"request": {
+				"auth": {
+					"type": "noauth"
+				},
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{base_url}}/estaciones/{{id_ws}}",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones",
+						"{{id_ws}}"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "8. Baja",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"8. Baja: 204\", () => pm.response.to.have.status(204));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "DELETE",
+				"header": [],
+				"url": {
+					"raw": "{{base_url}}/estaciones/{{id_ws}}",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones",
+						"{{id_ws}}"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "9. Baja repetida",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"9. Baja repetida: 404\", () => pm.response.to.have.status(404));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "DELETE",
+				"header": [],
+				"url": {
+					"raw": "{{base_url}}/estaciones/{{id_ws}}",
+					"host": [
+						"{{base_url}}"
+					],
+					"path": [
+						"estaciones",
+						"{{id_ws}}"
+					]
+				}
+			},
+			"response": []
+		}
+	],
+	"auth": {
+		"type": "apikey",
+		"apikey": [
+			{
+				"key": "key",
+				"value": "X-API-Key",
+				"type": "string"
+			},
+			{
+				"key": "value",
+				"value": "{{api_key}}",
+				"type": "string"
+			},
+			{
+				"key": "in",
+				"value": "header",
+				"type": "string"
+			}
+		]
+	},
+	"event": [
+		{
+			"listen": "prerequest",
+			"script": {
+				"type": "text/javascript",
+				"packages": {},
+				"requests": {},
+				"exec": [
+					""
+				]
+			}
+		},
+		{
+			"listen": "test",
+			"script": {
+				"type": "text/javascript",
+				"packages": {},
+				"requests": {},
+				"exec": [
+					""
+				]
+			}
+		}
+	],
+	"variable": [
+		{
+			"key": "base_url",
+			"value": "https://localhost:8443"
+		},
+		{
+			"key": "id_ws",
+			"value": "WS_01"
+		},
+		{
+			"key": "api_key",
+			"value": ""
+		},
+		{
+			"key": "token",
+			"value": ""
+		}
+	]
+}
