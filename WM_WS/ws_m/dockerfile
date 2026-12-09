@@ -2,14 +2,20 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-COPY common/ ./common/
-COPY wm_ws/ws_m/ ./wm_ws/ws_m/
+# Dependencias primero, para aprovechar la caché de capas (requests para el Registry, cryptography para el cifrado)
+COPY WM_WS/requirements.txt ./WM_WS/
+RUN pip install --no-cache-dir -r WM_WS/requirements.txt
 
-WORKDIR /app/wm_ws/ws_m
+COPY common/ ./common/
+COPY WM_WS/ws_m/ ./WM_WS/ws_m/
+
+WORKDIR /app/WM_WS/ws_m
 
 ENV PYTHONPATH=/app
 # Dentro de un contenedor, 127.0.0.1 solo lo ve ese contenedor: el Engine
 # (otro contenedor) no podría conectar. Escuchamos en todas las interfaces.
 ENV MONITOR_IP=0.0.0.0
+# El certificado público de la nube se monta al lanzar el contenedor (-v .../central.crt:/certs/central.crt:ro)
+ENV CA_CERT=/certs/central.crt
 
 ENTRYPOINT ["python", "-u", "WM_WS_M.py"]

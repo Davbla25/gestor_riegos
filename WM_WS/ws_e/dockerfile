@@ -2,10 +2,14 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-COPY common/ ./common/
-COPY wm_ws/ws_e/ ./wm_ws/ws_e/
+# Dependencias primero, para aprovechar la caché de capas (cryptography para el cifrado)
+COPY WM_WS/requirements.txt ./WM_WS/
+RUN pip install --no-cache-dir -r WM_WS/requirements.txt
 
-WORKDIR /app/wm_ws/ws_e
+COPY common/ ./common/
+COPY WM_WS/ws_e/ ./WM_WS/ws_e/
+
+WORKDIR /app/WM_WS/ws_e
 
 ENV PYTHONPATH=/app
 

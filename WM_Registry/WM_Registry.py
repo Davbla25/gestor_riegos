@@ -28,9 +28,10 @@ RESET = "\033[0m"
 API_KEY = os.environ.get("REGISTRY_API_KEY")
 TOKEN_HORAS = float(os.environ.get("TOKEN_HORAS", "24"))
 PUERTO = int(os.environ.get("REGISTRY_PORT", "8443"))
-#certificado y clave privada del servidor para el HTTPS
-CERT_FILE = os.environ.get("CERT_FILE", "certs/servidor.crt")
-KEY_FILE = os.environ.get("KEY_FILE", "certs/servidor.key")
+#certificado y clave privada del servidor para el HTTPS. Son los mismos que usa Central para el TLS de las
+#estaciones (los crea scripts/generar_certificado.sh), así las WS solo necesitan un .crt para validar los dos
+CERT_FILE = os.environ.get("CERT_FILE", "certs/central.crt")
+KEY_FILE = os.environ.get("KEY_FILE", "certs/central.key")
 
 app = Flask(__name__)
 

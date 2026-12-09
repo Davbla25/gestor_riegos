@@ -322,9 +322,15 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 3. **Quitar el `REGISTRO` sin token de Central (David).** Central sigue aceptando `REGISTRO#<id>#<ubicación>` de la
    Release 1, que da de alta una WS sin pasar por el Registry: cualquiera se salta la autenticación. Incumple el
    apartado 6.1 ("una WS sin autenticar no puede enviar ningún otro mensaje") y la guía (una WS no registrada debe
-   recibir la denegación). Se quita en cuanto el Monitor use `AUTH` (Aitana, en curso).
-4. **Cifrado de los mensajes (los dos).** Central ya entrega la clave en `AUTH_OK`, pero todavía no cifra ni descifra
-   las tramas (apartado 6.2). Hay que hacerlo a la vez en Central y en el Monitor/Engine: acordar cuándo para probarlo juntos.
+   recibir la denegación). **El Monitor ya usa `AUTH`: se puede quitar.** También para salir de `FUGA` (antes mandaba
+   `REGISTRO`), ahora se autentica de nuevo con su token, que en Central pasa por el mismo `dar_de_alta`.
+4. **Cifrado de los mensajes: falta el lado de la WS (Aitana).** Central ya lo tiene hecho (commit `9df2956`): cifra y
+   descifra todas las tramas tras `AUTH_OK`, envía y recibe `ERROR_CIFRADO`, muestra y audita la incidencia y su
+   recuperación, acepta el `LATIDO` y rechaza los mensajes con un id que no es el de la sesión. Falta el Monitor y el
+   Engine (apartados 6.2, 6.3, 6.5 y 7); en cuanto estén, lo probamos juntos.
+   Detalle a revisar entonces: Central da la incidencia por resuelta con **cualquier** mensaje que descifre bien, y el
+   apartado 6.5 dice que la resuelve el `LATIDO`. Si solo se altera la clave del Engine, un `ESTADO` del Monitor (que
+   sigue teniendo la clave buena) la cerraría y el siguiente latido la volvería a abrir.
 5. **Un solo certificado para Registry y Central.** El Registry lo lee de `CERT_FILE`/`KEY_FILE` y el Monitor de `CA_CERT`
    (por defecto `certs/servidor.*`); Central de `TLS_CERT`/`TLS_KEY` (`certs/central.*`). Aitana cambia los valores por
    defecto del Registry y del Monitor a `certs/central.crt` y `certs/central.key`, los que crea `scripts/generar_certificado.sh`.

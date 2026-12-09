@@ -86,7 +86,7 @@ if __name__ == "__main__":
     import os
     URL = os.environ.get("REGISTRY_URL", "https://localhost:8443")
     CLAVE = os.environ.get("REGISTRY_API_KEY", "clave-prueba")
-    CA = os.path.expanduser(os.environ.get("CA_CERT", "~/certs-prueba/servidor.crt"))
+    CA = os.path.expanduser(os.environ.get("CA_CERT", "certs/central.crt"))
 
     print("alta:        ", alta(URL, CLAVE, CA, "WS_PRUEBA", "Elche"))
     print("alta repetida:", alta(URL, CLAVE, CA, "WS_PRUEBA", "Elche"))

@@ -1,6 +1,8 @@
 import socket
+import ssl
 import time
 import common.protocol
+from common import cifrado
 import os
 import argparse
 import sys
@@ -19,10 +21,23 @@ RESET = "\033[0m"
 INTERVALO_SALUD = 1.5  
 TIMEOUT_SALUD = 5.0     
 PLAZO_ACK = 3.0        
-TICK = 0.2 
+TICK = 0.2
+INTERVALO_REINTENTO = 2.0   #segundos entre intentos de conexión con la Central
+PLAZO_AUTH = 8.0            #segundos que esperamos la respuesta al AUTH
 
 token_actual = None #token del registry (solo en memoria)
 cola_menu = queue.Queue() #órdenes del menú para el bucle principal
+
+#Mensajes que la Central nunca cifra (docs/contratos.md, apartados 6.1 y 6.3)
+EN_CLARO = ("AUTH_OK#", "AUTH_KO#", "ERROR_CIFRADO#")
+
+#Motivos del AUTH_KO explicados para el operario de la estación
+MOTIVOS_AUTH = {
+    "NO_REGISTRADA": "la estación no está dada de alta en WM_Registry",
+    "TOKEN_INVALIDO": "el token no es válido (renuévalo con la opción 3)",
+    "TOKEN_CADUCADO": "el token ha caducado (renuévalo con la opción 3)",
+    "EN_USO": "ya hay otra estación conectada con este ID",
+}
 
 def leer_argumentos():
     p = argparse.ArgumentParser(
@@ -44,8 +59,8 @@ def leer_argumentos():
                    help= "URL del registro" )
     p.add_argument("--registry-key",default= os.environ.get("REGISTRY_API_KEY"),
                    help= "API Key del registro" )
-    p.add_argument("--ca",default= os.environ.get("CA_CERT","certs/servidor.crt"),
-                   help= "CA del registro" )
+    p.add_argument("--ca",default= os.environ.get("CA_CERT","certs/central.crt"),
+                   help= "Certificado público de la nube (o CA_CERT): valida el Registry y la Central" )
     args = p.parse_args()
     if not args.id:
         p.error("falta el ID de la estación: usa --id o la variable STATION_ID")
@@ -72,8 +87,86 @@ def campo(texto):
         raise argparse.ArgumentTypeError("no puede estar vacío ni contener '#'")
     return texto
 
-def enviar_a_central(cliente, mensaje, cola):
-    paquete = common.protocol.empaquetar(mensaje)
+#########################################################################
+# Conexión segura con la Central: TLS + autenticación
+#########################################################################
+def crear_contexto_tls(ca):
+    #Contexto de cliente que SOLO confía en el certificado de nuestra nube (el .crt de --ca), no en cualquiera.
+    #Además comprueba que la IP a la que nos conectamos está en el certificado (check_hostname va activado)
+    contexto = ssl.create_default_context(cafile=ca)
+    #versiones antiguas de TLS tienen fallos conocidos
+    contexto.minimum_version = ssl.TLSVersion.TLSv1_2
+    return contexto
+
+
+def conectar_central(contexto, ip, puerto):
+    #Abre el socket, negocia TLS y hace el saludo ENQ/ACK. Devuelve el socket cifrado o lanza OSError
+    #(ssl.SSLError y socket.timeout también son OSError)
+    bruto = socket.create_connection((ip, puerto), timeout=5.0)
+    #para detectar una Central que desaparece sin cerrar el socket
+    common.protocol.activar_keepalive(bruto)
+    try:
+        #a partir de aquí todo lo que pase por el socket va cifrado con TLS: el token y la clave nunca viajan en claro
+        cliente = contexto.wrap_socket(bruto, server_hostname=ip)
+        cliente.send(common.protocol.ENQ)
+        if common.protocol.leer_trama(cliente) != common.protocol.ACK:
+            raise ConnectionError("WM_Central no ha aceptado el saludo (ENQ)")
+        return cliente
+    except BaseException:
+        bruto.close()
+        raise
+
+
+def autenticar(cliente, id_estacion, token):
+    #Envía AUTH con el token del Registry y espera la respuesta.
+    #Devuelve (clave, None) si es correcto o (None, motivo) si la Central lo rechaza. Si se corta la conexión lanza OSError
+    cliente.settimeout(PLAZO_AUTH)
+    try:
+        cliente.send(common.protocol.empaquetar(f"AUTH#{id_estacion}#{token}"))
+        limite = time.monotonic() + PLAZO_AUTH
+        while time.monotonic() < limite:
+            trama = common.protocol.leer_trama(cliente)
+            if trama is None:
+                raise ConnectionError("WM_Central ha cerrado la conexión durante la autenticación")
+            #el ACK es el acuse de nuestro AUTH: la respuesta llega después, en una trama de datos
+            if trama in (common.protocol.ACK, common.protocol.NACK):
+                continue
+            try:
+                mensaje = common.protocol.desempaquetar(trama)
+            except (ValueError, IndexError):
+                cliente.send(common.protocol.NACK)
+                continue
+            cliente.send(common.protocol.ACK)
+            partes = mensaje.split('#')
+            if partes[0] == "AUTH_OK" and len(partes) >= 3:
+                return partes[2], None
+            if partes[0] == "AUTH_KO":
+                return None, partes[2] if len(partes) >= 3 else "DESCONOCIDO"
+            #cualquier otra trama aquí es de antes de autenticarnos: la descartamos
+        raise ConnectionError("WM_Central no ha respondido a la autenticación")
+    finally:
+        cliente.settimeout(TICK)
+
+
+#########################################################################
+# Cifrado de los mensajes con la Central (Fernet, common/cifrado.py)
+#########################################################################
+def preparar_para_central(mensaje, clave):
+    #Con clave, todo va cifrado salvo ERROR_CIFRADO, que se manda justo cuando la clave no sirve
+    if clave and not mensaje.startswith("ERROR_CIFRADO#"):
+        return cifrado.cifrar(clave, mensaje)
+    return mensaje
+
+
+def leer_de_central(texto, clave):
+    #Lo contrario: descifra lo que llega de la Central. Si la clave no coincide, cifrado lanza ClaveIncorrecta
+    if not clave or texto.startswith(EN_CLARO):
+        return texto
+    return cifrado.descifrar(clave, texto)
+
+
+def enviar_a_central(cliente, mensaje, cola, clave=None):
+    paquete = common.protocol.empaquetar(preparar_para_central(mensaje, clave))
     try:
         for _ in range(3):
             cliente.send(paquete)
@@ -197,10 +290,25 @@ def WM_WS_M(args):
     servidor.setblocking(False)
     print(f"{AZUL}[INFO] Monitor escuchando al Engine en {IP_LOCAL}:{PUERTO_LOCAL}{RESET}")
 
+    #Sin el certificado de la nube no podemos comprobar que hablamos con nuestra Central: no arrancamos
+    try:
+        contexto_tls = crear_contexto_tls(args.ca)
+    except (OSError, ssl.SSLError) as e:
+        sys.exit(f"{ROJO}[ERROR] No se puede cargar el certificado {args.ca}: {e}{RESET}")
+
     conexion_engine = None
     cliente = None
     central_conectada = False
-    
+    #clave de cifrado que nos da la Central en AUTH_OK (None si no estamos autenticados)
+    clave = None
+    #si debemos (re)conectarnos solos. Lo activa la opción 2 del menú y lo apaga un AUTH_KO:
+    #con un token que no vale no tiene sentido reintentar, hay que renovarlo y volver a pulsar 2
+    quiere_conectar = False
+    t_reintento = 0.0
+    #para mostrar cada aviso una sola vez y no llenar la pantalla en cada reintento
+    aviso_central = None
+    incidencia_cifrado = False
+
     averia = False
     bloqueada = False
     estado_enviado = None
@@ -213,28 +321,64 @@ def WM_WS_M(args):
         while True:
             ahora = time.monotonic()
 
-            # --- 1. RECONEXIÓN A LA CENTRAL ---
-            if not central_conectada:
+            # --- 0. ÓRDENES DEL MENÚ ---
+            try:
+                orden_menu = cola_menu.get_nowait()
+            except queue.Empty:
+                orden_menu = None
+            if orden_menu == "AUTENTICAR":
+                if central_conectada:
+                    #ya hay conexión (por ejemplo, tras una revocación): nos autenticamos otra vez por ella
+                    try:
+                        nueva_clave, motivo = autenticar(cliente, ID_ESTACION, token_actual)
+                        if motivo:
+                            #tras AUTH_KO la Central cierra la conexión
+                            print(f"{ROJO}[AUTENTICACIÓN] WM_Central rechaza la autenticación: {MOTIVOS_AUTH.get(motivo, motivo)}{RESET}")
+                            central_conectada, clave, quiere_conectar = False, None, False
+                        else:
+                            clave, incidencia_cifrado = nueva_clave, False
+                            print(f"{VERDE}[AUTENTICACIÓN] Autenticada de nuevo en WM_Central: clave de cifrado nueva recibida{RESET}")
+                    except OSError as e:
+                        print(f"{ROJO}[CAÍDA DE CENTRAL] Se perdió conexión con WM_Central: {e}{RESET}")
+                        central_conectada, clave = False, None
+                else:
+                    quiere_conectar, t_reintento, aviso_central = True, 0.0, None
+                    print(f"{AZUL}[INFO] Conectando con WM_Central...{RESET}")
+
+            # --- 1. CONEXIÓN Y AUTENTICACIÓN EN LA CENTRAL ---
+            #Sin token (por ejemplo, tras darnos de baja con la opción 4) no hay con qué autenticarse: lo decimos y esperamos
+            if not central_conectada and quiere_conectar and not token_actual:
+                print(f"{AMARILLO}[AVISO] Sin token no se puede conectar con WM_Central: date de alta (1) o renueva el token (3) y después autentícate (2){RESET}")
+                quiere_conectar = False
+            #Solo si hay token y nos lo han pedido (opción 2), o si se cortó una conexión que ya estaba autenticada
+            if not central_conectada and quiere_conectar and token_actual and ahora >= t_reintento:
+                t_reintento = ahora + INTERVALO_REINTENTO
                 if cliente:
                     cliente.close()
-                cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                cliente.settimeout(5.0) 
-                #para detectar una Central que desaparece sin cerrar el socket
-                common.protocol.activar_keepalive(cliente)
+                    cliente = None
                 try:
-                    cliente.connect((IP_CENTRAL, PUERTO_CENTRAL))
-                    cliente.send(common.protocol.ENQ)
-                    if common.protocol.leer_trama(cliente) == common.protocol.ACK:
-                        cliente.send(common.protocol.empaquetar(f"REGISTRO#{ID_ESTACION}#{UBICACION}"))
-                        if common.protocol.leer_trama(cliente) == common.protocol.ACK:
-                            _ = common.protocol.leer_trama(cliente) 
-                            cliente.send(common.protocol.ACK)
-                            print(f"{VERDE}[INFO] Conectado y registrado en WM_Central{RESET}")
-                            central_conectada = True
-                            estado_enviado = None 
-                            cliente.settimeout(TICK)
-                except OSError:
-                    pass 
+                    cliente = conectar_central(contexto_tls, IP_CENTRAL, PUERTO_CENTRAL)
+                    nueva_clave, motivo = autenticar(cliente, ID_ESTACION, token_actual)
+                    if motivo:
+                        print(f"{ROJO}[AUTENTICACIÓN] WM_Central rechaza la autenticación: {MOTIVOS_AUTH.get(motivo, motivo)}{RESET}")
+                        quiere_conectar = False
+                        cliente.close()
+                        cliente = None
+                    else:
+                        clave, incidencia_cifrado = nueva_clave, False
+                        print(f"{VERDE}[INFO] Conectada y autenticada en WM_Central: clave de cifrado recibida{RESET}")
+                        central_conectada = True
+                        estado_enviado = None
+                        aviso_central = None
+                except ssl.SSLCertVerificationError as e:
+                    #el servidor no tiene nuestro certificado: puede ser otro servidor haciéndose pasar por la Central
+                    if aviso_central != "TLS":
+                        print(f"{ROJO}[TLS] Certificado de WM_Central no válido, conexión rechazada: {e.verify_message}{RESET}")
+                        aviso_central = "TLS"
+                except OSError as e:
+                    if aviso_central != "RED":
+                        print(f"{ROJO}[ERROR] Imposible conectar con WM_Central ({e}). Reintentando...{RESET}")
+                        aviso_central = "RED"
 
             # --- 2. ACEPTAR ENGINE (Local) ---
             if conexion_engine is None:
@@ -294,7 +438,9 @@ def WM_WS_M(args):
                 try:
                     if para_central:
                         print(f"{AZUL}[PUENTE] Reenviando a Central: {para_central}{RESET}")
-                        if not enviar_a_central(cliente, para_central, cola_ordenes):
+                        #PROVISIONAL hasta el paso 4: el Engine todavía manda sus mensajes en claro y los cifra el Monitor.
+                        #Cuando el Engine cifre con su clave (contratos, apartado 7), se reenviarán tal cual, sin tocarlos
+                        if not enviar_a_central(cliente, para_central, cola_ordenes, clave):
                             raise ConnectionError("Fallo al enviar trama a la Central")
 
                     if conexion_engine is None and (ahora - t_desconexion < 3.0):
@@ -303,15 +449,22 @@ def WM_WS_M(args):
                         estado = "FUGA" if (averia or conexion_engine is None) else "OK"
                         
                     if estado == "OK" and estado_enviado == "FUGA":
-                        print(f"{VERDE}[RECUPERACIÓN] Avería resuelta: registrando estación{RESET}")
-                        if enviar_a_central(cliente, f"REGISTRO#{ID_ESTACION}#{UBICACION}", cola_ordenes):
-                            estado_enviado = "OK"
-                            t_latido = ahora
-                            bloqueada = False
-                            reenviar_al_engine(conexion_engine, "ACTIVAR")
+                        #En la Release 1 se mandaba REGISTRO para salir de FUGA. Ahora el REGISTRO sin token desaparece
+                        #(contratos, apartado 14): nos autenticamos otra vez, que hace lo mismo en la Central y nos da clave nueva
+                        print(f"{VERDE}[RECUPERACIÓN] Avería resuelta: autenticando de nuevo la estación{RESET}")
+                        nueva_clave, motivo = autenticar(cliente, ID_ESTACION, token_actual)
+                        if motivo:
+                            print(f"{ROJO}[AUTENTICACIÓN] WM_Central rechaza la autenticación: {MOTIVOS_AUTH.get(motivo, motivo)}{RESET}")
+                            quiere_conectar = False
+                            raise ConnectionError("autenticación rechazada")
+                        clave, incidencia_cifrado = nueva_clave, False
+                        estado_enviado = "OK"
+                        t_latido = ahora
+                        bloqueada = False
+                        reenviar_al_engine(conexion_engine, "ACTIVAR")
                     elif estado != estado_enviado:
                         print(f"{VERDE if estado == 'OK' else ROJO}[ESTADO] Engine {estado}{RESET}")
-                        enviar_a_central(cliente, f"ESTADO#{ID_ESTACION}#{estado}", cola_ordenes)
+                        enviar_a_central(cliente, f"ESTADO#{ID_ESTACION}#{estado}", cola_ordenes, clave)
                         estado_enviado = estado
                         t_latido = ahora
 
@@ -334,16 +487,36 @@ def WM_WS_M(args):
                             cliente.send(common.protocol.NACK)
                             mensaje = None
 
+                    #todo lo que llega de la Central (también lo guardado en cola_ordenes) viene cifrado con nuestra clave
+                    if mensaje:
+                        try:
+                            mensaje = leer_de_central(mensaje, clave)
+                            if incidencia_cifrado:
+                                incidencia_cifrado = False
+                                print(f"{VERDE}[CIFRADO] Comunicación con WM_Central recuperada: la clave vuelve a coincidir{RESET}")
+                        except cifrado.ClaveIncorrecta:
+                            #la trama ha llegado bien (ya la acusamos con ACK), pero no la entendemos: se lo decimos a la Central
+                            if not incidencia_cifrado:
+                                incidencia_cifrado = True
+                                print(f"{ROJO}[CIFRADO] Mensajes con WM_Central no comprensibles (la clave no coincide){RESET}")
+                            enviar_a_central(cliente, f"ERROR_CIFRADO#{ID_ESTACION}", cola_ordenes, clave)
+                            mensaje = None
+
                     if mensaje:
                         accion = mensaje.split('#')[0]
                         if accion == "INICIAR_RIEGO":
                             print(f"{AMARILLO}[ORDEN RECIBIDA] Iniciando riego por orden de Central{RESET}")
                             if not reenviar_al_engine(conexion_engine, "INICIAR_RIEGO"):
-                                enviar_a_central(cliente, f"DENIEGA_RIEGO#{ID_ESTACION}#Engine no disponible", cola_ordenes)
+                                enviar_a_central(cliente, f"DENIEGA_RIEGO#{ID_ESTACION}#Engine no disponible", cola_ordenes, clave)
                         elif accion == "FIN_RIEGO":
                             print(f"{AMARILLO}[ORDEN RECIBIDA] Finalizando riego por orden de Central{RESET}")
                             if not reenviar_al_engine(conexion_engine, "FIN_RIEGO"):
-                                enviar_a_central(cliente, f"FIN_RIEGO#{ID_ESTACION}", cola_ordenes)
+                                enviar_a_central(cliente, f"FIN_RIEGO#{ID_ESTACION}", cola_ordenes, clave)
+                        elif accion == "ERROR_CIFRADO":
+                            #la Central no entiende lo que le mandamos: nuestra clave no es la suya
+                            print(f"{ROJO}[CIFRADO] WM_Central no puede descifrar nuestros mensajes: mensajes con WM_Central no comprensibles{RESET}")
+                            #contratos, apartado 7: el Engine también lo muestra
+                            reenviar_al_engine(conexion_engine, f"ERROR_CIFRADO#{ID_ESTACION}")
                         elif accion == "BLOQUEAR":
                             bloqueada = True
                             print(f"{AMARILLO}[ORDEN RECIBIDA] Estación FUERA DE SERVICIO por orden de la Central{RESET}")
@@ -357,7 +530,11 @@ def WM_WS_M(args):
 
                 except (ConnectionError, OSError) as e:
                     print(f"{ROJO}[CAÍDA DE CENTRAL] Se perdió conexión con WM_Central: {e}{RESET}")
-                    central_conectada = False 
+                    #la clave era de esa conexión: al reconectar nos autenticaremos y la Central nos dará otra.
+                    #quiere_conectar sigue igual: si la conexión estaba autenticada, reintentamos solos con el token
+                    central_conectada = False
+                    clave = None
+                    t_reintento = ahora + INTERVALO_REINTENTO
                     
             time.sleep(0.05) 
             
@@ -367,7 +544,7 @@ def WM_WS_M(args):
                 try:
                     print(f"{AMARILLO}[CIERRE] Avisando a la Central de la desconexión...{RESET}")
                     mensaje_despedida = f"ESTADO#{ID_ESTACION}#DESCONECTADA"
-                    cliente.send(common.protocol.empaquetar(mensaje_despedida))
+                    cliente.send(common.protocol.empaquetar(preparar_para_central(mensaje_despedida, clave)))
                     time.sleep(0.5) 
                 except Exception:
                     pass
