@@ -5,6 +5,9 @@ import os
 import argparse
 import sys
 import signal
+import threading
+import queue
+import cliente_registry
 
 # Códigos de colores ANSI para la consola
 VERDE = "\033[92m"
@@ -16,7 +19,10 @@ RESET = "\033[0m"
 INTERVALO_SALUD = 1.5  
 TIMEOUT_SALUD = 5.0     
 PLAZO_ACK = 3.0        
-TICK = 0.2            
+TICK = 0.2 
+
+token_actual = None #token del registry (solo en memoria)
+cola_menu = queue.Queue() #órdenes del menú para el bucle principal
 
 def leer_argumentos():
     p = argparse.ArgumentParser(
@@ -34,6 +40,12 @@ def leer_argumentos():
                    help="Puerto donde escucha al Engine (o MONITOR_PORT).")
     p.add_argument("--ip-local", default=os.environ.get("MONITOR_IP", "127.0.0.1"),
                    help="IP donde escucha al Engine (o MONITOR_IP). Usa 0.0.0.0 en contenedores separados.")
+    p.add_argument("--registry",default= os.environ.get("REGISTRY_URL","https://localhost:8443"),
+                   help= "URL del registro" )
+    p.add_argument("--registry-key",default= os.environ.get("REGISTRY_API_KEY"),
+                   help= "API Key del registro" )
+    p.add_argument("--ca",default= os.environ.get("CA_CERT","certs/servidor.crt"),
+                   help= "CA del registro" )
     args = p.parse_args()
     if not args.id:
         p.error("falta el ID de la estación: usa --id o la variable STATION_ID")
@@ -124,6 +136,55 @@ def manejador_sigterm(signum, frame):
     print(f"\n{AMARILLO}[CIERRE] Contenedor detenido (SIGTERM){RESET}")
     sys.exit(0)
 
+def menu(args):
+    global token_actual     #Si no se asigna como variable global aquí, crearíamos una variable nueva
+    time.sleep(1)   #Para que no se mezcle con los mensajes del arranque
+
+
+
+    while True:     
+        print("\n--- MENÚ MONITOR ---")
+        print(" 1. Darse de alta en WM_Registry")
+        print(" 2. Autenticarse en WM_Central")
+        print(" 3. Renovar token")
+        print(" 4. Darse de baja en WM_Registry")
+        opcion = input("Selecciona una opción: ").strip()
+
+        if opcion == "1":
+            token, error = cliente_registry.alta(args.registry, args.registry_key, args.ca, args.id, args.ubicacion)
+            if error:
+                    print(f"{ROJO}[REGISTRY] {error}{RESET}")
+            else:
+                token_actual = token
+                print(f"{VERDE}[REGISTRY] Alta correcta. Token recibido{RESET}")
+
+        elif opcion == "2":
+            if token_actual is None:
+                print(f"{AMARILLO}[AVISO] Primero date de alta (1) o renueva el token (3){RESET}")
+            else:
+                cola_menu.put("AUTENTICAR")
+
+        elif opcion == "3":
+            token, error = cliente_registry.renovar(args.registry, args.registry_key, args.ca, args.id)
+            if error:
+                    print(f"{ROJO}[REGISTRY] {error}{RESET}")
+            else:
+                token_actual = token
+                print(f"{VERDE}[REGISTRY] Renovación correcta. Token recibido{RESET}")
+
+        elif opcion == "4":
+            token, error = cliente_registry.baja(args.registry, args.registry_key, args.ca, args.id)
+            if error:
+                    print(f"{ROJO}[REGISTRY] {error}{RESET}")
+            else:
+                token_actual = None
+                print(f"{VERDE}[REGISTRY] Baja correcta.{RESET}")
+
+        else:
+            print(f"{ROJO}[ERROR] Opción no válida{RESET}")
+
+
+
 def WM_WS_M(args):
     IP_CENTRAL, PUERTO_CENTRAL = args.central
     IP_LOCAL, PUERTO_LOCAL = args.ip_local, args.puerto_local
@@ -148,6 +209,7 @@ def WM_WS_M(args):
     t_desconexion = time.monotonic()
 
     try:
+        threading.Thread(target= menu, args=(args,), daemon=True).start()
         while True:
             ahora = time.monotonic()
 
