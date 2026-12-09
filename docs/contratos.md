@@ -300,14 +300,22 @@ Nunca devuelve tokens ni claves, solo su estado.
 
 ## 11. Parada por clima (David)
 
-Central consulta la tabla `clima` cada segundo y actúa **solo cuando cambia** `alerta`:
+Hecho. Central revisa la tabla `clima` cada segundo (en la misma vuelta que las bajas) y deja cada WS conectada como le toca.
+No guarda en memoria qué estaciones paró el clima: lo deduce de la BD, así que tras un reinicio lo vuelve a aplicar.
 
-- **Empieza la alerta:** si la WS no riega, pasa a `PARADA` y se le envía `BLOQUEAR`. Si riega, el riego termina con normalidad
-  (resumen al operario) y después pasa a `PARADA`. *Pendiente de confirmar con el profesor si se espera a que termine solo
-  o Central le manda `FIN_RIEGO`.*
-- **Termina la alerta:** la WS vuelve a `DISPONIBLE` (`ACTIVAR`), salvo que siga bloqueada por otro motivo
-  (bloqueo manual desde Central o clave revocada).
-- La alerta está en la BD: si Central se reinicia, la sigue aplicando.
+| Alerta | Estado de la WS | Central |
+| :-- | :-- | :-- |
+| Sí | `DISPONIBLE` | Envía `BLOQUEAR` y la pasa a `PARADA` **sin** marcar el bloqueo manual |
+| Sí | `REGANDO` | Envía `FIN_RIEGO`. Cuando la WS contesta `FIN_RIEGO#id#volumen`, el riego se cierra como `NORMAL` (resumen al operario) y en la vuelta siguiente se aplica la fila anterior |
+| No | `PARADA`, sin bloqueo manual y con la clave activa | Envía `ACTIVAR` y la pasa a `DISPONIBLE` |
+
+- Las órdenes son las de siempre (`BLOQUEAR`, `FIN_RIEGO`, `ACTIVAR`), cifradas: **el Monitor y el Engine no necesitan nada nuevo.**
+- Una WS que se autentica con la alerta vigente queda `PARADA` y recibe `BLOQUEAR` tras el `AUTH_OK`.
+- Durante la alerta, "Activar" desde el menú de Central se rechaza. "Bloquear" una WS ya parada solo anota el bloqueo
+  manual: seguirá parada cuando acabe la alerta.
+- Se avisa a los operarios (`INFO#ALL#...` y `INFO#<op>#...`) y se audita (`BLOQUEO`, `ACTIVACION`, `RIEGO_FIN`).
+- Decidido (David, 09/12): con riego en curso, Central le manda `FIN_RIEGO` en vez de esperar (un riego indefinido
+  no acabaría nunca). Pendiente de confirmar con el profesor.
 
 ## 12. Front (Aitana)
 
@@ -325,7 +333,7 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 
 ## 14. Pendiente de acordar
 
-1. Con alerta de clima y riego en curso: ¿esperar a que acabe solo o mandarle parar? (preguntar al profesor).
+1. **Decidido (David): con alerta de clima y riego en curso, Central manda `FIN_RIEGO`** (apartado 11). Falta que lo confirme el profesor.
 2. Formato de `ciudades.txt` (apartado 10).
 3. **Hecho (David): Central ya no acepta `REGISTRO`.** Daba de alta una WS sin pasar por el Registry. Ahora, a una
    conexión sin autenticar solo le admite `AUTH`; a lo demás responde `ERROR#Estación no autenticada: envía AUTH antes

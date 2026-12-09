@@ -85,6 +85,11 @@ def registrar_estacion(id_estacion, ubicacion):
                    caudal = NULL, volumen = NULL,
                    estado = CASE WHEN bloqueo_manual = 1 THEN 'PARADA' ELSE 'DISPONIBLE' END""",
                    (id_estacion, ubicacion))
+    #con alerta de clima vigente tampoco puede regar: también la dejamos PARADA (sin marcar bloqueo_manual,
+    #así cuando acabe la alerta Central sabe que puede activarla)
+    cursor.execute("""UPDATE estaciones SET estado = 'PARADA' WHERE id = ?
+                   AND EXISTS (SELECT 1 FROM clima WHERE id_estacion = ? AND alerta = 1)""",
+                   (id_estacion, id_estacion))
     #cerramos conexión
     cursor.close()
     conexion.commit()
@@ -409,3 +414,34 @@ def borrar_estacion(id_estacion):
     cursor.close()
     conexion.commit()
     conexion.close()
+
+
+#########################################################################
+# Parada por clima (Release 2)
+#########################################################################
+
+def hay_alerta_clima(id_estacion):
+    #La tabla clima la escribe API_Central con lo que manda WM_W
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("SELECT alerta FROM clima WHERE id_estacion = ?", (id_estacion,))
+    resultado = cursor.fetchone()
+    cursor.close()
+    conexion.close()
+    return bool(resultado and resultado[0])
+
+def situacion_clima():
+    #Para cada estación: estado, si la central la bloqueó a mano, si tiene alerta de clima y si tiene la clave revocada.
+    #Con esto Central decide cada segundo si tiene que pararla o activarla por el clima
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    #LEFT JOIN: una estación sin fila en clima (WM_W aún no ha enviado nada) o en claves cuenta como 0
+    cursor.execute("""SELECT e.id, e.estado, e.bloqueo_manual, COALESCE(c.alerta, 0), COALESCE(k.revocada, 0)
+                      FROM estaciones e
+                      LEFT JOIN clima c ON c.id_estacion = e.id
+                      LEFT JOIN claves k ON k.id_estacion = e.id""")
+    resultado = [{"id": fila[0], "estado": fila[1], "bloqueo_manual": bool(fila[2]),
+                  "alerta": bool(fila[3]), "revocada": bool(fila[4])} for fila in cursor.fetchall()]
+    cursor.close()
+    conexion.close()
+    return resultado
