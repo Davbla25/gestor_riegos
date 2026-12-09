@@ -326,6 +326,24 @@ Central consulta la tabla `clima` cada segundo y actúa **solo cuando cambia** `
   clima y alertas de WM_W; operarios; mensajes y errores (`/eventos`).
 - Si API_Central no responde, lo muestra ("API_Central no disponible") y sigue reintentando.
 
+**Hecho (Aitana), en `WM_Front/`.** Servidor Node.js sin dependencias (`servidor.js`) que sirve la página y reenvía
+`GET /api/<ruta>` a API_Central (solo `estaciones`, `riegos`, `clima`, `operarios` y `eventos`). El navegador solo habla
+con el Front: no necesita la dirección de API_Central ni CORS. Probado con la API_Central real, su caída y su vuelta.
+
+**Despliegue en la nube (David):** servicio en el `docker-compose.yml`, construido desde la raíz.
+
+```yaml
+  front:
+    build: { context: ., dockerfile: WM_Front/dockerfile }
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      API_CENTRAL_URL: http://api_central:8000   # nombre del servicio de API_Central en el compose
+```
+
+No depende de API_Central para arrancar (`depends_on` no hace falta): si no está, la página lo muestra. Abrir el 3000
+en el Security Group de AWS. El panel se ve en `http://<IP de AWS>:3000`.
+
 ## 13. Mensajes de error comunes
 
 Visibles en Central y Front: "Imposible conectar con WS X. Mensajes no comprensibles.", "WS X no disponible. WS fuera de servicio.",

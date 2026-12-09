@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="es">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Water Management · Panel de control</title>
+    <link rel="stylesheet" href="estilo.css">
+</head>
+<body>
+<header class="cabecera">
+    <div class="marca">
+        <span class="logo" aria-hidden="true">💧</span>
+        <div>
+            <h1>Water Management</h1>
+            <p class="subtitulo">Panel de control de WM_Central</p>
+        </div>
+    </div>
+    <div class="conexion">
+        <span id="estado-api" class="pastilla pastilla-espera">Conectando…</span>
+        <span id="actualizado" class="actualizado"></span>
+    </div>
+</header>
+
+<main>
+    <!-- Avisos: errores y situaciones que el operador debe ver (API caída, incidencias, alertas...) -->
+    <section id="avisos" class="avisos" aria-live="polite"></section>
+
+    <!-- Cifras resumen -->
+    <section class="resumen">
+        <div class="cifra"><span id="n-conectadas" class="numero">–</span><span class="etiqueta">Estaciones conectadas</span></div>
+        <div class="cifra"><span id="n-regando" class="numero">–</span><span class="etiqueta">Regando ahora</span></div>
+        <div class="cifra"><span id="n-alertas" class="numero">–</span><span class="etiqueta">Alertas de clima</span></div>
+        <div class="cifra"><span id="n-incidencias" class="numero">–</span><span class="etiqueta">Incidencias</span></div>
+    </section>
+
+    <section class="bloque">
+        <h2>Estaciones de riego</h2>
+        <div id="estaciones" class="tarjetas"></div>
+    </section>
+
+    <div class="dos-columnas">
+        <section class="bloque">
+            <h2>Riegos en curso</h2>
+            <div class="tabla-envoltorio"><table>
+                <thead><tr><th>Estación</th><th>Operario</th><th>Inicio</th><th class="num">Volumen</th></tr></thead>
+                <tbody id="riegos"></tbody>
+            </table></div>
+        </section>
+        <section class="bloque">
+            <h2>Clima (WM_W)</h2>
+            <div class="tabla-envoltorio"><table>
+                <thead><tr><th>Estación</th><th>Ciudad</th><th class="num">Temp.</th><th>Estado</th><th>Actualizado</th></tr></thead>
+                <tbody id="clima"></tbody>
+            </table></div>
+        </section>
+    </div>
+
+    <div class="dos-columnas columnas-eventos">
+        <section class="bloque">
+            <h2>Operarios</h2>
+            <ul id="operarios" class="lista-operarios"></ul>
+        </section>
+        <section class="bloque">
+            <h2>Últimos eventos</h2>
+            <ol id="eventos" class="eventos"></ol>
+        </section>
+    </div>
+</main>
+
+<footer class="pie">Se actualiza cada 2 segundos con los datos de API_Central · Sistemas Distribuidos 26/27</footer>
+
+<script src="panel.js"></script>
+</body>
+</html>

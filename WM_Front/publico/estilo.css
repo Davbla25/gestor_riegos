@@ -1,0 +1,172 @@
+/* Colores como variables: se cambian en un solo sitio y hay modo oscuro automático */
+:root {
+    --fondo: #f3f6f9;
+    --superficie: #ffffff;
+    --borde: #dde3ea;
+    --texto: #1c2733;
+    --texto-suave: #5d6b7a;
+    --acento: #1769aa;
+
+    /* Colores de los estados (los mismos que el panel de consola de WM_Central) */
+    --desconectada: #8a949e;
+    --disponible: #2e9d55;
+    --solicitada: #d9a400;
+    --regando: #1f8f4a;
+    --fuga: #d33a3a;
+    --parada: #e07a16;
+    --sin-autenticar: #6b7cc4;
+
+    --error-fondo: #fdecec;
+    --error-borde: #f2b8b8;
+    --aviso-fondo: #fff5e5;
+    --aviso-borde: #f3d19c;
+    --ok-fondo: #e9f7ee;
+    --ok-borde: #b7e2c5;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --fondo: #0f151b;
+        --superficie: #18212a;
+        --borde: #2a3642;
+        --texto: #e6edf3;
+        --texto-suave: #98a6b3;
+        --acento: #5aa9e6;
+        --error-fondo: #3a1d1f;
+        --error-borde: #6b3236;
+        --aviso-fondo: #3a2c17;
+        --aviso-borde: #6b5126;
+        --ok-fondo: #173023;
+        --ok-borde: #2b5a3e;
+    }
+}
+
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    background: var(--fondo);
+    color: var(--texto);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+}
+
+/* ---------- Cabecera ---------- */
+.cabecera {
+    display: flex; flex-wrap: wrap; gap: 12px;
+    align-items: center; justify-content: space-between;
+    padding: 14px 24px;
+    background: var(--superficie);
+    border-bottom: 1px solid var(--borde);
+    position: sticky; top: 0; z-index: 1;
+}
+.marca { display: flex; align-items: center; gap: 12px; }
+.logo { font-size: 30px; }
+h1 { margin: 0; font-size: 20px; }
+.subtitulo { margin: 0; color: var(--texto-suave); font-size: 13px; }
+.conexion { display: flex; align-items: center; gap: 12px; }
+.actualizado { color: var(--texto-suave); font-size: 13px; }
+
+.pastilla {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.pastilla-ok { background: var(--ok-fondo); color: var(--disponible); border: 1px solid var(--ok-borde); }
+.pastilla-error { background: var(--error-fondo); color: var(--fuga); border: 1px solid var(--error-borde); }
+.pastilla-espera { background: var(--aviso-fondo); color: var(--parada); border: 1px solid var(--aviso-borde); }
+
+/* ---------- Contenido ---------- */
+main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 8px; }
+/* Si API_Central no responde, los datos se quedan a la vista pero apagados: son los últimos conocidos */
+main.sin-datos-nuevos .bloque, main.sin-datos-nuevos .resumen { opacity: .55; }
+
+.bloque {
+    background: var(--superficie);
+    border: 1px solid var(--borde);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 18px;
+    min-width: 0;
+}
+h2 { margin: 0 0 12px; font-size: 16px; }
+.vacio { color: var(--texto-suave); font-style: italic; margin: 4px 0; }
+
+.dos-columnas { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.columnas-eventos { grid-template-columns: 1fr 2fr; }
+@media (max-width: 860px) { .dos-columnas, .columnas-eventos { grid-template-columns: 1fr; } }
+
+/* ---------- Avisos ---------- */
+.avisos { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
+.avisos:empty { display: none; }
+.aviso {
+    padding: 10px 14px; border-radius: 8px; border: 1px solid;
+    display: flex; gap: 10px; align-items: baseline;
+}
+.aviso-error { background: var(--error-fondo); border-color: var(--error-borde); }
+.aviso-alerta { background: var(--aviso-fondo); border-color: var(--aviso-borde); }
+.aviso-icono { font-weight: 700; }
+
+/* ---------- Cifras resumen ---------- */
+.resumen { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+@media (max-width: 700px) { .resumen { grid-template-columns: repeat(2, 1fr); } }
+.cifra {
+    background: var(--superficie); border: 1px solid var(--borde); border-radius: 10px;
+    padding: 12px 16px; display: flex; flex-direction: column;
+}
+.numero { font-size: 26px; font-weight: 700; }
+.etiqueta { color: var(--texto-suave); font-size: 13px; }
+
+/* ---------- Tarjetas de estaciones ---------- */
+.tarjetas { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.tarjeta {
+    border: 1px solid var(--borde); border-left: 6px solid var(--color-estado, var(--desconectada));
+    border-radius: 8px; padding: 12px 14px; background: var(--superficie);
+}
+.tarjeta-cabecera { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.tarjeta-id { font-weight: 700; font-size: 16px; }
+.tarjeta-ubicacion { color: var(--texto-suave); font-size: 13px; margin: 2px 0 8px; }
+.estado {
+    padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    color: #fff; background: var(--color-estado, var(--desconectada));
+}
+.datos { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; font-size: 13px; }
+.datos dt { color: var(--texto-suave); }
+.datos dd { margin: 0; }
+.marca-ok { color: var(--disponible); font-weight: 600; }
+.marca-mal { color: var(--fuga); font-weight: 600; }
+.marca-aviso { color: var(--parada); font-weight: 600; }
+
+/* Un color por estado (variable --color-estado que usan el borde y la etiqueta) */
+.e-DESCONECTADA { --color-estado: var(--desconectada); }
+.e-DISPONIBLE { --color-estado: var(--disponible); }
+.e-SOLICITADA { --color-estado: var(--solicitada); }
+.e-REGANDO { --color-estado: var(--regando); }
+.e-FUGA { --color-estado: var(--fuga); }
+.e-PARADA { --color-estado: var(--parada); }
+.e-SIN_AUTENTICAR { --color-estado: var(--sin-autenticar); }
+/* Regando: parpadea, como en la consola */
+.e-REGANDO .estado { animation: latido 1.2s ease-in-out infinite; }
+@keyframes latido { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .e-REGANDO .estado { animation: none; } }
+
+/* ---------- Tablas ---------- */
+.tabla-envoltorio { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--borde); white-space: nowrap; }
+th { color: var(--texto-suave); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ---------- Operarios y eventos ---------- */
+.lista-operarios { list-style: none; margin: 0; padding: 0; }
+.lista-operarios li { padding: 6px 0; border-bottom: 1px solid var(--borde); }
+.lista-operarios li:last-child { border-bottom: 0; }
+.op-id { font-weight: 600; margin-right: 8px; }
+
+.eventos { list-style: none; margin: 0; padding: 0; max-height: 380px; overflow-y: auto; font-size: 13px; }
+.eventos li {
+    display: grid; grid-template-columns: 72px 1fr; gap: 2px 10px;
+    padding: 6px 0; border-bottom: 1px solid var(--borde);
+}
+.ev-hora { color: var(--texto-suave); font-variant-numeric: tabular-nums; }
+.ev-titulo { font-weight: 600; }
+.ev-error .ev-titulo { color: var(--fuga); }
+.ev-desc { grid-column: 2; color: var(--texto-suave); overflow-wrap: anywhere; }
+
+.pie { text-align: center; color: var(--texto-suave); font-size: 12px; padding: 8px 16px 20px; }
