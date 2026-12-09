@@ -1,0 +1,3 @@
+# Ciudad de cada estación de riego: WS_01=Ciudad (se puede añadir el país: Alicante,ES)
+WS_01=Alicante,ES
+WS_02=Madrid,ES

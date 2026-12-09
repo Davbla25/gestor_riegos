@@ -4,6 +4,7 @@ import time
 import argparse
 from kafka import KafkaProducer, KafkaConsumer
 from kafka.errors import KafkaError
+import socket
 
 # Códigos de colores ANSI para la consola
 VERDE = "\033[92m"
@@ -16,7 +17,7 @@ RESET = "\033[0m"
 #   python WM_FO.py <broker host:puerto> <ID_OPERARIO> [fichero_servicios]
 # ---------------------------------------------------------
 # Se rellenan en configurar(), a partir de los argumentos
-KAFKA_SERVER = ID_OPERARIO = FICHERO = NOMBRE = None
+KAFKA_SERVER = ID_OPERARIO = FICHERO = NOMBRE = IP_OPERARIO = None
 DURACION_RIEGO = PLAZO_RESPUESTA = 0.0
 ESPERA_ENTRE_SERVICIOS = 4  # s, según la especificación                                      
 TOPIC_PETICIONES = "peticiones_operarios"
@@ -48,14 +49,27 @@ def leer_argumentos():
                    help="Segundos de riego en modo fichero antes de pedir la parada.")
     p.add_argument("--plazo-respuesta", default=os.environ.get("FO_PLAZO_RESPUESTA", "10"), type=numero_positivo,
                    help="Segundos sin respuesta tras los que se da por caída a la Central.")
+    p.add_argument("--ip", default=os.environ.get("FO_IP", None),
+                   help= "IP del equipo del operario para la auditoría (o FO_IP). Indícala en Docker; si no, se detecta sola.")
     args = p.parse_args()
     if not args.id:
         p.error("falta el ID del operario: usa --id o la variable FO_ID")
     return args
 
+def detectar_ip():
+    #Truco para saber nuestra IP de red: "conectamos" un socket UDP hacia fuera (no se envía nada)
+    #y miramos qué IP ha elegido el sistema para salir. Dentro de Docker será la del contenedor: usa --ip
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "desconocida"
 
 def configurar(args):
-    global KAFKA_SERVER, ID_OPERARIO, FICHERO, NOMBRE, DURACION_RIEGO, PLAZO_RESPUESTA
+    global KAFKA_SERVER, ID_OPERARIO, FICHERO, NOMBRE, DURACION_RIEGO, PLAZO_RESPUESTA, IP_OPERARIO
     host, puerto = args.broker
     KAFKA_SERVER = f"{host}:{puerto}"
     ID_OPERARIO = args.id
@@ -63,6 +77,11 @@ def configurar(args):
     FICHERO = args.fichero
     DURACION_RIEGO = args.duracion_riego
     PLAZO_RESPUESTA = args.plazo_respuesta
+    if args.ip is not None:
+        IP_OPERARIO = args.ip
+    else:
+        IP_OPERARIO = detectar_ip()
+
 
     
 def mostrar_panel_fo(contenido):
@@ -210,7 +229,8 @@ def enviar(mensaje):
     try:
         mensaje_nuevo = mensaje.encode('utf-8')
         id_operario = ID_OPERARIO.encode('utf-8')
-        productor.send(TOPIC_PETICIONES, key=id_operario, value=mensaje_nuevo).get(timeout=5)
+        ip_operario = IP_OPERARIO.encode('utf-8')
+        productor.send(TOPIC_PETICIONES, key=id_operario, value=mensaje_nuevo, headers=[("ip", ip_operario)]).get(timeout=5)
         return True
     except KafkaError as e:
         print(f"[ERROR] Imposible conectar con Kafka: {e}")
@@ -362,7 +382,7 @@ def main():
     global productor, consumidor
     configurar(leer_argumentos())
     print("--- INICIANDO APLICACIÓN DE OPERARIO ---")
-    print(f"ID: {ID_OPERARIO} | Nombre: {NOMBRE} | Servidor Kafka: {KAFKA_SERVER}")
+    print(f"ID: {ID_OPERARIO} | Nombre: {NOMBRE} | Servidor Kafka: {KAFKA_SERVER} | IP: {IP_OPERARIO}")
     print("-" * 40)
 
     try:

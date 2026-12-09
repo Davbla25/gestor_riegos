@@ -261,6 +261,11 @@ Igual que en la Release 1, más:
 Sin cambios, salvo la IP para la auditoría: cada mensaje lleva la cabecera de Kafka `ip` con la IP del equipo del operario
 (argumento `--ip`, porque dentro de Docker la IP detectada es la del contenedor). No se cifra.
 
+- **Hecho en el FO (Aitana):** `--ip` o `FO_IP`; si no se indica, el FO la detecta (en Docker saldría la del contenedor).
+  Probado con Kafka: la cabecera llega en todos los mensajes.
+- **Falta en Central (David):** leerla en `iniciar_kafka` y pasarla a la auditoría. Las cabeceras son una lista de parejas
+  `(nombre, bytes)`: `ip = dict(mensaje.headers or []).get("ip", b"").decode() or None`.
+
 ## 9. API_Central (David)
 
 HTTP en el puerto 8000. Responde JSON y permite CORS (la llama el navegador desde el Front).
