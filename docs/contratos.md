@@ -225,6 +225,8 @@ Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los pro
   1. Si regaba, cierra el riego (motivo `BAJA`) y avisa al operario.
   2. Envía `BAJA#<id>`, borra su clave y la quita de `estaciones` (el histórico de `riegos` se conserva). Lo audita.
   3. Cierra la conexión.
+- Si la WS dada de baja no está conectada, Central solo la borra de `estaciones` y de `claves`, y lo audita.
+- Con la clave revocada no se le puede enviar `BAJA` cifrado: Central cierra la conexión sin mensaje.
 - El Monitor muestra "Estación dada de baja en el sistema", envía `SIN_CLAVE` al Engine y **no** se reconecta solo.
 - Un token que caduca con la WS conectada **no** la desconecta: el token solo se comprueba al autenticarse.
 

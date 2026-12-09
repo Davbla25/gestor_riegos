@@ -39,6 +39,11 @@ contexto_tls = None
 #  incidencia: True mientras no nos entendemos con la estación por la clave (ERROR_CIFRADO)
 sesiones = {}
 
+#Cada cuántos segundos revisa Central lo que cambian otros procesos en la BD compartida (bajas del Registry)
+INTERVALO_VIGILANCIA = 1
+#Estaciones a las que ya se ha mandado la orden de baja, para no repetirla mientras su hilo la ejecuta
+bajas_en_curso = set()
+
 
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
@@ -215,6 +220,10 @@ def WM_Central():
     hilo_kafka = threading.Thread(target=iniciar_kafka, args=(ip_kafka,), daemon=True)
     hilo_kafka.start()
 
+    #hilo que revisa cada segundo la BD compartida (bajas en el Registry)
+    hilo_vigilancia = threading.Thread(target=vigilar_bd, daemon=True)
+    hilo_vigilancia.start()
+
     #Creamos un socket servidor usando AF_INET y SOCK_STREAM
     servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     #Habilitamos la opción de poder reutilizar un puerto por si relanzamos varias veces la central
@@ -370,6 +379,8 @@ def despachar_orden(orden, direccion, conexion, buzon):
         pendientes = activar(id_est, conexion)
     elif accion == "REVOCAR":
         pendientes = revocar(id_est, conexion)
+    elif accion == "BAJA":
+        pendientes = dar_de_baja(id_est, conexion)
     else:
         print(f"[ORDEN DESCONOCIDA] {orden}")
         return
@@ -912,6 +923,63 @@ def revocar(id_estacion, conexion):
         print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
         raise EstacionInalcanzable(f"La estación {id_estacion} no acusó REVOCAR")
     return pendientes
+
+
+#Se ejecuta en el hilo de la estación cuando el Registry la ha dado de baja estando conectada
+def dar_de_baja(id_estacion, conexion):
+    pendientes = []
+    # Leemos ANTES de borrarla
+    estado = db_manager.obtener_estado(id_estacion)
+    operario = db_manager.obtener_operario(id_estacion)
+    riego = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_BAJA)
+
+    # Le avisamos cifrado (si tiene la clave revocada no hay con qué: solo se cierra la conexión)
+    sesion = sesiones.get(conexion)
+    if sesion and sesion["clave"]:
+        comprobar_ack(conexion, f"BAJA#{id_estacion}", pendientes)
+
+    db_manager.borrar_estacion(id_estacion)
+    # La quitamos de las conectadas ANTES de cerrar: así el finally de manejar_hilo no la intenta marcar DESCONECTADA
+    coleccion_buzones.pop(id_estacion, None)
+    bajas_en_curso.discard(id_estacion)
+    detalle = f" Riego cortado: {texto_resumen(riego)}." if riego else ""
+    print(f"[BAJA] La estación {id_estacion} se ha dado de baja en el Registry: se desconecta y se borra.{detalle}")
+    auditar("CENTRAL", None, "BAJA", "OK", f"Estación {id_estacion} dada de baja en el Registry: desconectada y borrada.{detalle}")
+    if estado == "REGANDO" and operario:
+        notificar_operario(f"ERROR#{operario}#Riego interrumpido: la estación {id_estacion} se ha dado de baja.{detalle}")
+    # Error de red a propósito: manejar_hilo sale del bucle y cierra la conexión
+    raise ConnectionAbortedError(f"Estación {id_estacion} dada de baja")
+
+
+#########################################################################
+# Vigilancia de la base de datos compartida
+#########################################################################
+def vigilar_bd():
+    #El Registry y API_Central son otros procesos: lo que cambian en la BD no nos llega por ningún mensaje,
+    #así que lo revisamos cada segundo
+    while True:
+        try:
+            comprobar_bajas()
+        except Exception as e:
+            #un fallo puntual (BD ocupada...) no debe parar la vigilancia
+            print(f"[ERROR INTERNO] Vigilancia de la BD: {type(e).__name__}: {e}")
+        time.sleep(INTERVALO_VIGILANCIA)
+
+
+def comprobar_bajas():
+    for id_estacion in db_manager.estaciones_sin_credenciales():
+        buzon = coleccion_buzones.get(id_estacion)
+        if buzon:
+            #conectada: el socket es de su hilo, así que le dejamos la orden en el buzón (una sola vez)
+            if id_estacion not in bajas_en_curso:
+                bajas_en_curso.add(id_estacion)
+                buzon.put(("BAJA", "CENTRAL", id_estacion))
+        else:
+            #no conectada: basta con borrarla de la BD (y olvidar una orden de baja que no llegó a ejecutarse)
+            bajas_en_curso.discard(id_estacion)
+            db_manager.borrar_estacion(id_estacion)
+            print(f"[BAJA] La estación {id_estacion} (no conectada) se ha dado de baja en el Registry: se borra")
+            auditar("CENTRAL", None, "BAJA", "OK", f"Estación {id_estacion} dada de baja en el Registry (no estaba conectada): borrada")
 
 
 #########################################################################

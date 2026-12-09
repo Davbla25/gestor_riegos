@@ -13,6 +13,7 @@ MOTIVO_DESCONEXION = "DESCONEXION"      #se ha perdido la conexión con la estac
 MOTIVO_REINICIO = "REINICIO_CENTRAL"    #la central se reinició con el riego abierto
 MOTIVO_INTERRUMPIDO = "INTERRUMPIDO"    #la estación se registró de nuevo (o se abrió otro riego) con este abierto
 MOTIVO_REVOCACION = "REVOCACION"        #CENTRAL ha revocado la clave de cifrado de la estación
+MOTIVO_BAJA = "BAJA"                    #la estación se ha dado de baja en WM_Registry
 
 def iniciar_bd():
     #Hacemos conexión con la base de datos, si no existe la creamos
@@ -385,6 +386,26 @@ def revocar_clave(id_estacion):
     conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE claves SET clave = NULL, revocada = 1, actualizada = ? WHERE id_estacion = ?", (time.time(), id_estacion))
+    cursor.close()
+    conexion.commit()
+    conexion.close()
+
+def estaciones_sin_credenciales():
+    #Estaciones que Central conoce pero que ya no están en el Registry (se han dado de baja)
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("SELECT id FROM estaciones WHERE id NOT IN (SELECT id_estacion FROM credenciales)")
+    resultado = [fila[0] for fila in cursor.fetchall()]
+    cursor.close()
+    conexion.close()
+    return resultado
+
+def borrar_estacion(id_estacion):
+    #Quita la estación y su clave. El histórico de riegos se conserva
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("DELETE FROM estaciones WHERE id = ?", (id_estacion,))
+    cursor.execute("DELETE FROM claves WHERE id_estacion = ?", (id_estacion,))
     cursor.close()
     conexion.commit()
     conexion.close()
