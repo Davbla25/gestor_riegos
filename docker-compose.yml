@@ -5,6 +5,8 @@ services:
     ports:
       - "9092:9092"
     environment:
+      # Hora de España en los registros y en la auditoría (los contenedores usan UTC si no se indica)
+      TZ: Europe/Madrid
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       # INTERNAL (kafka:19092): para los contenedores de este compose
@@ -46,6 +48,7 @@ services:
     entrypoint: ["python", "-u", "/app/WM_Central/WM_Central.py"]
     command: ["8080", "kafka:19092"]
     environment:
+      TZ: Europe/Madrid
       DB_PATH: /data/water_management-db
       AUDIT_LOG: /data/auditoria_central.log
       TLS_CERT: /certs/central.crt
@@ -65,6 +68,7 @@ services:
     ports:
       - "8443:8443"
     environment:
+      TZ: Europe/Madrid
       # ":?" hace que docker compose se niegue a arrancar (con este mensaje) si falta la variable en el .env
       REGISTRY_API_KEY: ${REGISTRY_API_KEY:?Falta REGISTRY_API_KEY en el fichero .env}
       TOKEN_HORAS: ${TOKEN_HORAS:-24}
@@ -83,6 +87,7 @@ services:
     ports:
       - "8000:8000"
     environment:
+      TZ: Europe/Madrid
       API_CENTRAL_KEY: ${API_CENTRAL_KEY:?Falta API_CENTRAL_KEY en el fichero .env}
       DB_PATH: /data/water_management-db
       # Cada proceso escribe su propio fichero de log (la tabla auditoria de la BD es una sola)
@@ -98,6 +103,7 @@ services:
     ports:
       - "3000:3000"
     environment:
+      TZ: Europe/Madrid
       # Nombre del servicio de API_Central dentro de la red del compose. El navegador solo habla con el Front
       API_CENTRAL_URL: http://api_central:8000
     # Sin depends_on: si API_Central no está, el Front arranca igual y la página lo muestra
