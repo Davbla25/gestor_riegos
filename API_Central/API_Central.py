@@ -38,6 +38,17 @@ app = Flask(__name__)
 #########################################################################
 # Base de datos
 #########################################################################
+def iniciar_bd():
+    #Crea las tablas que falten. Así la API funciona aunque Central no haya arrancado nunca con esta BD
+    #(por ejemplo, tras un despliegue nuevo): devuelve listas vacías en vez de "no such table"
+    conexion = bd_compartida.conectar()
+    try:
+        with conexion:
+            bd_compartida.crear_tablas_compartidas(conexion.cursor())
+    finally:
+        conexion.close()
+
+
 def consultar(sql, parametros=()):
     #Devuelve todas las filas como diccionarios ({"columna": valor}), que es lo que se convierte a JSON
     conexion = bd_compartida.conectar()
@@ -319,6 +330,11 @@ def metodo_no_permitido(e):
 if __name__ == "__main__":
     if not API_KEY:
         sys.exit(f"{ROJO}[ERROR] Falta la variable API_CENTRAL_KEY{RESET}")
+    try:
+        iniciar_bd()
+    except sqlite3.Error as e:
+        #no tumbamos la API: las peticiones responderán 503 hasta que la BD esté disponible
+        print(f"{ROJO}[ERROR BD] No se han podido crear las tablas: {e}{RESET}")
     print(f"{VERDE}[INFO] API_Central escuchando por HTTP en el puerto {PUERTO} (BD: {bd_compartida.RUTA_BD}){RESET}")
     #0.0.0.0: acepta conexiones de otros equipos (y desde fuera del contenedor), no solo de este
     app.run(host="0.0.0.0", port=PUERTO)

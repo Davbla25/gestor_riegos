@@ -20,42 +20,9 @@ def iniciar_bd():
     conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
 
-    #Creamos la tabla de las estaciones, donde se guarda su id, ubicación y estado
-    cursor.execute('''CREATE TABLE IF NOT EXISTS estaciones
-    (id TEXT PRIMARY KEY ,
-    ubicacion TEXT,
-    operario_actual TEXT,
-    caudal TEXT,
-    volumen REAL,
-    estado TEXT CHECK( estado IN ('DISPONIBLE', 'SOLICITADA', 'FUGA', 'PARADA', 'REGANDO', 'DESCONECTADA')))''' )
-    #El estado solo puede estar en determinados valores indicados en la documentación
-
-    #El bloqueo se guarda aparte del estado: el estado cambia al desconectarse o al haber una fuga, pero la orden de
-    #bloqueo de la central sigue vigente hasta que la propia central la levante.
-    #Si la tabla es de una versión anterior no tiene la columna, así que la añadimos
-    cursor.execute("PRAGMA table_info(estaciones)")
-    if "bloqueo_manual" not in [columna[1] for columna in cursor.fetchall()]:
-        cursor.execute("ALTER TABLE estaciones ADD COLUMN bloqueo_manual INTEGER NOT NULL DEFAULT 0")
-
-    #Tablas que compartimos con WM_Registry y API_Central (credenciales, claves, clima y auditoría)
+    #Creamos las tablas si no existen. Todas (también estaciones, operarios y riegos, que solo escribe Central) se crean
+    #en bd_compartida: así API_Central y el Registry pueden arrancar aunque Central todavía no lo haya hecho
     bd_compartida.crear_tablas_compartidas(cursor)
-
-    cursor.execute('''CREATE TABLE IF NOT EXISTS operarios
-        (id TEXT PRIMARY KEY ,
-        nombre TEXT )''' )
-
-    #Registro permanente de cada riego. Un riego está ABIERTO mientras su columna fin está vacía (NULL).
-    #inicio y fin son horas (time.time()), así que la duración es fin - inicio.
-    #actualizado guarda la hora de la última métrica: si la central cae con un riego abierto, es la mejor hora de fin que conocemos
-    cursor.execute('''CREATE TABLE IF NOT EXISTS riegos
-        (id INTEGER PRIMARY KEY AUTOINCREMENT,
-        id_estacion TEXT NOT NULL,
-        operario TEXT,
-        inicio REAL NOT NULL,
-        actualizado REAL NOT NULL,
-        fin REAL,
-        volumen REAL DEFAULT 0,
-        motivo_fin TEXT)''' )
 
      #si la central se paró con riegos abiertos, los cerramos con la hora de su última actualización
     cursor.execute("UPDATE riegos SET fin = actualizado, motivo_fin = ? WHERE fin IS NULL", (MOTIVO_REINICIO,))

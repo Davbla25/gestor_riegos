@@ -166,8 +166,11 @@ def iniciar_kafka(ip_kafka):
                 #el try va DENTRO del bucle: un mensaje defectuoso no debe parar la escucha de los siguientes
                 try:
                     texto_recibido = mensaje.value.decode('utf-8')
+                    #El FO manda la IP de su equipo en la cabecera "ip" (por Kafka no sabemos de dónde viene el mensaje).
+                    #Las cabeceras son una lista de parejas (nombre, bytes). Solo se usa para la auditoría
+                    ip_operario = dict(mensaje.headers or []).get("ip", b"").decode('utf-8', errors="replace") or None
                     print(f"[KAFKA] Petición recibida: {texto_recibido}")
-                    tratar_mensaje_operario(texto_recibido)
+                    tratar_mensaje_operario(texto_recibido, ip_operario)
                 except Exception as e:
                     print(f"[ERROR KAFKA] No se pudo tratar el mensaje {mensaje.value!r}: {e}")
         except Exception as e:
@@ -651,7 +654,12 @@ def dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista
             raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
 
 
-def tratar_mensaje_operario(mensaje):
+#Guarda en la auditoría una petición de un operario, con la IP que el FO manda en la cabecera de Kafka
+def auditar_operario(id_operario, ip, resultado, descripcion):
+    auditar(id_operario, (ip, None) if ip else None, "PETICION_OPERARIO", resultado, descripcion)
+
+
+def tratar_mensaje_operario(mensaje, ip=None):
     #separamos la información, que viene marcada entre #
     argumentos = mensaje.split('#')
     #Guardamos el comando que nos ha llegado
@@ -671,29 +679,36 @@ def tratar_mensaje_operario(mensaje):
             if not db_manager.existe_operario(argumentos[1]):
                 print(f"[PETICION DE RIEGO] El operario {argumentos[1]}, no está dado de alta, debes hacerlo antes de hacer peticiones")
                 notificar_operario(f"ERROR#{argumentos[1]}#no está dado de alta, debes hacerlo antes de hacer peticiones")
+                auditar_operario(argumentos[1], ip, "ERROR", f"Pide iniciar el riego en {argumentos[2]}: operario no dado de alta")
             else:
                 if argumentos[2] in coleccion_buzones:
                     buzon = coleccion_buzones[argumentos[2]]
                     buzon.put(argumentos)
+                    auditar_operario(argumentos[1], ip, "OK", f"Pide iniciar el riego en {argumentos[2]}")
                 else:
                     notificar_operario(f"ERROR#{argumentos[1]}#La estación {argumentos[2]} no está online en estos momentos")
+                    auditar_operario(argumentos[1], ip, "ERROR", f"Pide iniciar el riego en {argumentos[2]}: estación no conectada")
 
         case "PETICION_PARADA":
             #primero comprobamos que el operario esté dado de alta
             if not db_manager.existe_operario(argumentos[1]):
                 print(f"[PETICION DE PARADA] El operario {argumentos[1]}, no está dado de alta, debes hacerlo antes de hacer peticiones")
                 notificar_operario(f"ERROR#{argumentos[1]}#no está dado de alta, debes hacerlo antes de hacer peticiones")
+                auditar_operario(argumentos[1], ip, "ERROR", f"Pide detener el riego en {argumentos[2]}: operario no dado de alta")
             else:
                 if argumentos[2] in coleccion_buzones:
                     buzon = coleccion_buzones[argumentos[2]]
                     buzon.put(argumentos)
+                    auditar_operario(argumentos[1], ip, "OK", f"Pide detener el riego en {argumentos[2]}")
                 else:
                     notificar_operario(f"ERROR#{argumentos[1]}#La estación {argumentos[2]} no está online en estos momentos")
+                    auditar_operario(argumentos[1], ip, "ERROR", f"Pide detener el riego en {argumentos[2]}: estación no conectada")
 
         case "REGISTRO_FO":
             db_manager.registrar_operario(argumentos[1], argumentos[2])
             print(f"[ALTA DE OPERARIO] El operario: {argumentos[1]} se ha dado de alta con el nombre: {argumentos[2]} ")
             notificar_operario(f"INFO#{argumentos[1]}#Se ha dado de alta con el nombre: {argumentos[2]} ")
+            auditar_operario(argumentos[1], ip, "OK", f"Alta de operario con el nombre {argumentos[2]}")
 
         case "LISTAR_ESTACIONES":
             # 1. Comprobamos que el operario esté dado de alta
@@ -716,6 +731,7 @@ def tratar_mensaje_operario(mensaje):
         case _:
             print(f"[ERROR DE MENSAJE] el mensaje: {mensaje} enviado por: {argumentos[1]}, no sigue la convención especificada")
             notificar_operario(f"ERROR#{argumentos[1]}#El mensaje: {mensaje} enviado por: {argumentos[1]}, no sigue la convención especificada")
+            auditar_operario(argumentos[1], ip, "ERROR", f"Petición desconocida: {accion}")
 
 
 #función que vamos a usar para comprobar que el mensaje se ha enviado correctamente
