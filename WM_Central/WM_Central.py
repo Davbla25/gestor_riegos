@@ -1,5 +1,7 @@
 import sys
+import os
 import socket
+import ssl
 import threading
 import common.protocol
 from common import auditoria
@@ -25,11 +27,30 @@ coleccion_buzones = {}
 #Variable donde guardamos el productor de Kafka
 productor_respuestas = None
 
+#Certificado y clave privada para el TLS con las estaciones (ver scripts/generar_certificado.sh)
+RUTA_CERTIFICADO = os.environ.get("TLS_CERT", "certs/central.crt")
+RUTA_CLAVE_TLS = os.environ.get("TLS_KEY", "certs/central.key")
+#Contexto TLS con el que se protegen las conexiones de las estaciones (None solo si se arranca con SIN_TLS=1)
+contexto_tls = None
+
 
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
 class EstacionInalcanzable(ConnectionError):
     pass
+#########################################################################
+# TLS
+#########################################################################
+def crear_contexto_tls():
+    #Contexto de servidor: presenta nuestro certificado y cifra toda la conexión con la estación.
+    #Así el token del AUTH y la clave que le devolvemos no viajan nunca en claro
+    contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    #No aceptamos versiones antiguas de TLS, que tienen fallos conocidos
+    contexto.minimum_version = ssl.TLSVersion.TLSv1_2
+    contexto.load_cert_chain(RUTA_CERTIFICADO, RUTA_CLAVE_TLS)
+    return contexto
+
+
 #########################################################################
 # Auditoría
 #########################################################################
@@ -111,6 +132,20 @@ def WM_Central():
     puerto_escucha = int(sys.argv[1])
     ip_kafka = sys.argv[2]
 
+    #Sin certificado no arrancamos: el enunciado exige que la comunicación con las estaciones sea segura.
+    #SIN_TLS=1 solo sirve para pruebas en local, mientras el Monitor no tenga TLS
+    global contexto_tls
+    if os.environ.get("SIN_TLS") == "1":
+        print(f"{AMARILLO}[AVISO] Arrancando SIN TLS (SIN_TLS=1): solo para pruebas en local{RESET}")
+    else:
+        try:
+            contexto_tls = crear_contexto_tls()
+        except (OSError, ssl.SSLError) as e:
+            print(f"{ROJO}[ERROR] No se puede cargar el certificado TLS ({RUTA_CERTIFICADO}, {RUTA_CLAVE_TLS}): {e}{RESET}")
+            print("Genéralo con scripts/generar_certificado.sh o indica su ruta con TLS_CERT y TLS_KEY")
+            sys.exit(1)
+        print(f"[SISTEMA] TLS activado con el certificado {RUTA_CERTIFICADO}")
+
     #creamos el productor de kafka para contestar a los usuarios
     global productor_respuestas
     productor_respuestas = KafkaProducer(bootstrap_servers=[ip_kafka], value_serializer=lambda m: m.encode('utf-8'), max_block_ms=5000)
@@ -150,10 +185,20 @@ def manejar_hilo(conexion, direccion):
     #creamos una variable para guardar el id de la estación por si se corta la conexión
     id_estacion_actual = None
     try:
-        #vamos a establecer un tiempo limite de espera de un segundo y medio
-        conexion.settimeout(1.5)
         #para enterarnos si la estación desaparece sin cerrar el socket (corte de red, equipo apagado...)
         common.protocol.activar_keepalive(conexion)
+        if contexto_tls:
+            #Negociación TLS. Se hace aquí, en el hilo de la estación, y no en el accept(): así un cliente lento o
+            #que no habla TLS no deja bloqueadas a las demás. Damos 5 s porque por internet tarda más que un mensaje
+            conexion.settimeout(5)
+            try:
+                conexion = contexto_tls.wrap_socket(conexion, server_side=True)
+            except (ssl.SSLError, OSError) as e:
+                print(f"[TLS] Conexión de {direccion} rechazada: no ha completado la negociación TLS ({e})")
+                auditar(None, direccion, "ERROR", "ERROR", f"Conexión rechazada: negociación TLS fallida ({type(e).__name__})")
+                return
+        #vamos a establecer un tiempo limite de espera de un segundo y medio
+        conexion.settimeout(1.5)
         # Leemos el primer mensaje para el saludo inicial
         trama_inicial = common.protocol.leer_trama(conexion)
 
