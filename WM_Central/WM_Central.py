@@ -3,6 +3,7 @@ import socket
 import threading
 import common.protocol
 from common import auditoria
+from common import cifrado
 import db_manager
 from kafka import KafkaConsumer, KafkaProducer
 import queue
@@ -180,10 +181,14 @@ def manejar_hilo(conexion, direccion):
                     continue
                 #desempaquetamos la trama, devolvemos ACK y pasamos a analizar el mensaje
                 mensaje_recibido = common.protocol.desempaquetar(trama_recibida)
-                print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
+                if mensaje_recibido.startswith("AUTH#"):
+                    #el token es secreto: no se muestra por consola
+                    print(f"[MENSAJE de {direccion}]: AUTH#{mensaje_recibido.split('#')[1]}#***")
+                else:
+                    print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
                 conexion.send(common.protocol.ACK)
-                #guardamos el id de la estación si manda registro
-                if mensaje_recibido.startswith("REGISTRO#"):
+                #guardamos el id de la estación si manda registro o autenticación
+                if mensaje_recibido.startswith(("REGISTRO#", "AUTH#")):
                     argumentos = mensaje_recibido.split('#')
                     id_estacion_actual = argumentos[1]
                 tratar_mensaje_estacion(mensaje_recibido, direccion, conexion, buzon_salida)
@@ -309,7 +314,6 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             id_estacion = argumentos[1]
             ubicacion = argumentos[2]
 
-            estado_previo = db_manager.obtener_estado(id_estacion)
             #comprobamos que la estación no está ya dada de alta para evitar duplicados
             if id_estacion in coleccion_buzones:
                 #comprobamos que no sea una estaión registrándose de nuevo
@@ -322,29 +326,32 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                     # Levantamos un error de red para forzar a manejar_hilo a cerrar este socket intruso
                     raise ConnectionAbortedError(f"Intento de duplicar la estación {id_estacion}")
 
-             #Si se registra de nuevo con un riego abierto, el registro lo corta: lo cerramos para no perder lo regado
-            #(registrar_estacion sobrescribe la fila de la estación y borraría el operario y el volumen)
-            operario_previo = db_manager.obtener_operario(id_estacion)
-            riego_previo = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_INTERRUMPIDO)
- 
-            db_manager.registrar_estacion(id_estacion, ubicacion)
-            print(f"[REGISTRO]: anotada la estación {id_estacion} en {ubicacion}")
-            auditar(id_estacion, direccion, "CAMBIO_ESTADO", "OK", f"Registrada en {ubicacion}: pasa a {db_manager.obtener_estado(id_estacion)}")
-            #Nos guardamos la cola en un diccionario para después poder acceder a ella desde Kafka y el menú
-            coleccion_buzones[argumentos[1]] = buzon_salida
-            if riego_previo and operario_previo:
-                notificar_operario(f"ERROR#{operario_previo}#La estación {id_estacion} se ha vuelto a registrar y ha interrumpido el riego. Regado: {texto_resumen(riego_previo)}.")
-            #si la central la había bloqueado, el registro la deja en PARADA en vez de DISPONIBLE
-            bloqueada = db_manager.obtener_estado(id_estacion) == "PARADA"
-            if estado_previo == "FUGA":
-                situacion = "sigue Fuera de Servicio" if bloqueada else "vuelve a estar DISPONIBLE"
-                notificar_operario(f"INFO#ALL#La avería en la estación {id_estacion} ha sido reparada y {situacion}.")
-            comprobar_ack(conexion, "Estación correctamente dada de alta en el sistema", lista_pendientes)
-            if bloqueada:
-                #la estación puede haberse reiniciado y no recordar el bloqueo, así que se lo repetimos
-                print(f"[REGISTRO] La estación {id_estacion} sigue bloqueada: le reenviamos el bloqueo")
-                if not comprobar_ack(conexion, f"BLOQUEAR#{id_estacion}", lista_pendientes):
-                    raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
+            dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
+                        "Estación correctamente dada de alta en el sistema")
+
+        #Autenticación con el token del Registry (sustituye al REGISTRO de la Release 1)
+        case "AUTH":
+            id_estacion = argumentos[1]
+            token = argumentos[2]
+            ubicacion, motivo = db_manager.comprobar_token(id_estacion, token)
+            #si el token es bueno, comprobamos que no haya otra conexión usando ya ese id
+            #(la misma conexión sí puede volver a autenticarse, por ejemplo tras una revocación)
+            if not motivo and id_estacion in coleccion_buzones and coleccion_buzones[id_estacion] is not buzon_salida:
+                motivo = "EN_USO"
+            if motivo:
+                print(f"[AUTENTICACIÓN] Rechazada la estación {id_estacion}: {motivo}")
+                auditar(id_estacion, direccion, "AUTENTICACION", "ERROR", f"Autenticación rechazada: {motivo}")
+                comprobar_ack(conexion, f"AUTH_KO#{id_estacion}#{motivo}", lista_pendientes)
+                #levantamos un error de red para que manejar_hilo cierre la conexión
+                raise ConnectionAbortedError(f"Autenticación rechazada para {id_estacion}: {motivo}")
+
+            #clave nueva en cada autenticación: si alguien tuviera la anterior, ya no le sirve
+            clave = cifrado.generar_clave()
+            db_manager.guardar_clave(id_estacion, clave)
+            print(f"[AUTENTICACIÓN] Estación {id_estacion} autenticada: le enviamos su clave de cifrado")
+            auditar(id_estacion, direccion, "AUTENTICACION", "OK", "Token válido: clave de cifrado nueva entregada")
+            dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
+                        f"AUTH_OK#{id_estacion}#{clave}")
 
         #Este caso se da si se pide iniciar el riego desde la propia estación
         case "INICIAR_RIEGO":
@@ -443,6 +450,34 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             comprobar_ack(conexion, f"[ERROR DE MENSAJE] el mensaje: {mensaje}, no sigue la convención especificada", lista_pendientes)
     #Ahora tratamos las posibles tramas olvidadas
     procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
+
+
+#Da de alta la estación en Central (con REGISTRO o tras un AUTH correcto) y le contesta con el mensaje respuesta
+def dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes, respuesta):
+    estado_previo = db_manager.obtener_estado(id_estacion)
+    #Si se registra de nuevo con un riego abierto, el registro lo corta: lo cerramos para no perder lo regado
+    #(registrar_estacion sobrescribe la fila de la estación y borraría el operario y el volumen)
+    operario_previo = db_manager.obtener_operario(id_estacion)
+    riego_previo = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_INTERRUMPIDO)
+
+    db_manager.registrar_estacion(id_estacion, ubicacion)
+    print(f"[REGISTRO]: anotada la estación {id_estacion} en {ubicacion}")
+    auditar(id_estacion, direccion, "CAMBIO_ESTADO", "OK", f"Registrada en {ubicacion}: pasa a {db_manager.obtener_estado(id_estacion)}")
+    #Nos guardamos la cola en un diccionario para después poder acceder a ella desde Kafka y el menú
+    coleccion_buzones[id_estacion] = buzon_salida
+    if riego_previo and operario_previo:
+        notificar_operario(f"ERROR#{operario_previo}#La estación {id_estacion} se ha vuelto a registrar y ha interrumpido el riego. Regado: {texto_resumen(riego_previo)}.")
+    #si la central la había bloqueado, el registro la deja en PARADA en vez de DISPONIBLE
+    bloqueada = db_manager.obtener_estado(id_estacion) == "PARADA"
+    if estado_previo == "FUGA":
+        situacion = "sigue Fuera de Servicio" if bloqueada else "vuelve a estar DISPONIBLE"
+        notificar_operario(f"INFO#ALL#La avería en la estación {id_estacion} ha sido reparada y {situacion}.")
+    comprobar_ack(conexion, respuesta, lista_pendientes)
+    if bloqueada:
+        #la estación puede haberse reiniciado y no recordar el bloqueo, así que se lo repetimos
+        print(f"[REGISTRO] La estación {id_estacion} sigue bloqueada: le reenviamos el bloqueo")
+        if not comprobar_ack(conexion, f"BLOQUEAR#{id_estacion}", lista_pendientes):
+            raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
 
 
 def tratar_mensaje_operario(mensaje):
