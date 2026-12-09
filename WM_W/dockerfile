@@ -1,0 +1,16 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Dependencias primero, para aprovechar la caché de capas
+COPY WM_W/requirements.txt ./WM_W/
+RUN pip install --no-cache-dir -r WM_W/requirements.txt
+
+# Solo el código: ciudades.txt se monta al lanzar el contenedor, así los cambios (a mano o desde el menú)
+# se ven fuera y sobreviven a un reinicio. Las claves llegan por variables de entorno
+COPY WM_W/WM_W.py ./WM_W/
+
+WORKDIR /app/WM_W
+ENV CIUDADES=/datos/ciudades.txt
+
+ENTRYPOINT ["python", "-u", "WM_W.py"]

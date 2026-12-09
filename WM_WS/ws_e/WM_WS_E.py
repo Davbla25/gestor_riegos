@@ -2,6 +2,7 @@ import socket
 import threading
 import time
 import common.protocol
+from common import cifrado
 import os
 import argparse
 import queue # Añadido para comunicar el menú con el socket
@@ -15,8 +16,15 @@ RESET = "\033[0m"
 
 TICK = 1.0  # timeout del socket; los envíos periódicos se miden con el reloj
 
+INTERVALO_LATIDO = 5.0   # cada cuántos segundos se manda el LATIDO cifrado a la Central
+INTERVALO_AVISOS = 10.0  # un aviso que se repite (error de cifrado) se muestra como mucho cada estos segundos
+
 ko = False  # avería simulada: se alterna desde el teclado
 cola_comandos = queue.Queue() # Cola para pasar los comandos del menú al hilo principal
+# Clave de cifrado de la estación: la manda el Monitor (CLAVE#id#clave) cuando se autentica en la Central.
+# Es global para que también la pueda cambiar el menú (opción "Alterar la clave")
+clave = None
+clave_guardada = None
 
 #######################################################
 # Lectura de los argumentos
@@ -79,16 +87,33 @@ def numero_positivo(texto):
 #########################################################
 
 def enviar(conexion, mensaje):
+    #Mensajes para el Monitor (SALUD): van en claro, la conexión con el Monitor es local
     conexion.send(common.protocol.empaquetar(mensaje))
 
+def enviar_a_central(conexion, mensaje):
+    #Mensajes para la Central: se cifran con la clave de la estación y el Monitor los reenvía tal cual.
+    #Sin clave no se pueden enviar (la estación no está autenticada o le han revocado la clave)
+    if clave is None:
+        print(f"{AMARILLO}[CIFRADO] Sin clave de cifrado: no se puede enviar {mensaje.split('#')[0]} a WM_Central{RESET}")
+        return False
+    try:
+        conexion.send(common.protocol.empaquetar(cifrado.cifrar(clave, mensaje)))
+        return True
+    except cifrado.ClaveIncorrecta as e:
+        #la clave ni siquiera tiene un formato válido
+        print(f"{ROJO}[CIFRADO] {e}{RESET}")
+        return False
+
 def escuchar_teclado():
-    global ko
+    global ko, clave, clave_guardada
     time.sleep(1) # Pausa inicial para que no se pise con los logs de arranque
     while True:
         print(f"\n--- MENÚ ENGINE ({ROJO + 'KO' + RESET if ko else VERDE + 'OK' + RESET}) ---")
         print(" 1. Alternar avería simulada (Fuga)")
         print(" 2. Iniciar riego manual")
         print(" 3. Parar riego manual")
+        print(" 4. Alterar la clave")
+        print(" 5. Restaurar la clave")
         opcion = input("Selecciona una opción: ").strip()
         
         if opcion == "1":
@@ -98,6 +123,22 @@ def escuchar_teclado():
             cola_comandos.put("INICIAR_RIEGO")
         elif opcion == "3":
             cola_comandos.put("FIN_RIEGO")
+        elif opcion == "4":
+            if clave is None:
+                print(f"{ROJO}[CIFRADO] No hay clave que alterar: la estación no está autenticada{RESET}")
+            else:
+                #solo guardamos la buena: si se pulsa 4 dos veces, la segunda no debe guardar la ya alterada
+                if clave_guardada is None:
+                    clave_guardada = clave
+                clave = cifrado.generar_clave()
+                print(f"{AMARILLO}[CIFRADO] Clave ALTERADA: WM_Central no entenderá los mensajes de esta estación{RESET}")
+        elif opcion == "5":
+            if clave_guardada is None:
+                print(f"{ROJO}[CIFRADO] No hay clave que restaurar (no se ha alterado){RESET}")
+            else:
+                clave = clave_guardada
+                clave_guardada = None
+                print(f"{VERDE}[CIFRADO] Clave restaurada: los mensajes vuelven a ser comprensibles para WM_Central{RESET}")
         else:
             print("[ERROR] Opción no válida")
 
@@ -105,6 +146,8 @@ def escuchar_teclado():
 # Bucle principal
 #########################################################
 def WM_WS_E(args):
+    #la clave la cambian los mensajes CLAVE y SIN_CLAVE del Monitor
+    global clave, clave_guardada
     IP_LOCAL, PUERTO_LOCAL = args.monitor
     ID_ESTACION = args.id
     CAUDAL = args.caudal
@@ -117,10 +160,8 @@ def WM_WS_E(args):
     regando = False
     bloqueada = False
     volumen = 0.0
-    t_ultimo = t_metrica = 0.0
-    estado_salud_anterior = None # <-- AÑADE ESTO AQUÍ
-
-
+    t_ultimo = t_metrica = t_latido = 0.0
+    t_aviso_cifrado = -INTERVALO_AVISOS
     estado_salud_anterior = None
     while True:
         cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -157,22 +198,43 @@ def WM_WS_E(args):
                         enviar(cliente, f"SALUD#{ID_ESTACION}#{'KO' if ko else 'OK'}")
                     elif accion == "INICIAR_RIEGO":
                         if bloqueada:
-                            enviar(cliente, f"DENIEGA_RIEGO#{ID_ESTACION}#Estación fuera de servicio")
+                            enviar_a_central(cliente, f"DENIEGA_RIEGO#{ID_ESTACION}#Estación fuera de servicio")
                         elif ko:
-                            enviar(cliente, f"DENIEGA_RIEGO#{ID_ESTACION}#Estación averiada")
+                            enviar_a_central(cliente, f"DENIEGA_RIEGO#{ID_ESTACION}#Estación averiada")
                         else:
                             regando = True
                             volumen = 0.0
                             t_ultimo = t_metrica = ahora
                             print(f"{VERDE}[RIEGO] Válvula abierta por petición remota{RESET}")
-                            enviar(cliente, f"AUTORIZA_RIEGO#{ID_ESTACION}")
+                            enviar_a_central(cliente, f"AUTORIZA_RIEGO#{ID_ESTACION}")
                     elif accion == "FIN_RIEGO":
                         if regando:
                             volumen += CAUDAL / 60 * (ahora - t_ultimo)
-                            enviar(cliente, f"METRICAS#{ID_ESTACION}#{CAUDAL}#{round(volumen, 2)}")
+                            enviar_a_central(cliente, f"METRICAS#{ID_ESTACION}#{CAUDAL}#{round(volumen, 2)}")
                             print(f"{AZUL}[RIEGO] Válvula cerrada. Total regado: {round(volumen, 2)} L{RESET}")
                         regando = False
-                        enviar(cliente, f"FIN_RIEGO#{ID_ESTACION}#{round(volumen, 2)}")
+                        enviar_a_central(cliente, f"FIN_RIEGO#{ID_ESTACION}#{round(volumen, 2)}")
+                    elif accion == "CLAVE":
+                        #CLAVE#id#clave: la Central nos ha autenticado (o renovado la clave tras una revocación)
+                        clave = mensaje.split('#')[2]
+                        #si había una clave guardada por "Alterar la clave", ya es antigua: restaurarla rompería la comunicación
+                        clave_guardada = None
+                        t_latido = ahora
+                        print(f"{VERDE}[CIFRADO] Clave de cifrado recibida: los mensajes a WM_Central irán cifrados{RESET}")
+                    elif accion == "SIN_CLAVE":
+                        #clave revocada o estación dada de baja: no podemos hablar con la Central, así que no regamos
+                        clave = None
+                        clave_guardada = None
+                        if regando:
+                            volumen += CAUDAL / 60 * (ahora - t_ultimo)
+                            regando = False
+                            print(f"{AZUL}[RIEGO] Válvula cerrada por pérdida de la clave. Total regado: {round(volumen, 2)} L{RESET}")
+                        print(f"{ROJO}[CIFRADO] Sin clave de cifrado: estación FUERA DE SERVICIO hasta que el Monitor se autentique de nuevo{RESET}")
+                    elif accion == "ERROR_CIFRADO":
+                        #la Central no puede descifrar lo que le mandamos: nuestra clave no es la suya
+                        if ahora - t_aviso_cifrado > INTERVALO_AVISOS:
+                            print(f"{ROJO}[CIFRADO] Mensajes con WM_Central no comprensibles: la clave no coincide con la de la Central{RESET}")
+                            t_aviso_cifrado = ahora
                     elif accion == "BLOQUEAR":
                         regando = False
                         bloqueada = True
@@ -187,19 +249,21 @@ def WM_WS_E(args):
                     if comando_manual == "INICIAR_RIEGO":
                         if bloqueada or ko or regando:
                             print(f"{AMARILLO}[AVISO] No se puede iniciar: estación bloqueada, en fuga o ya regando{RESET}")
+                        elif clave is None:
+                            print(f"{AMARILLO}[AVISO] No se puede iniciar: la estación no está autenticada en WM_Central (sin clave){RESET}")
                         else:
                             regando = True
                             volumen = 0.0
                             t_ultimo = t_metrica = ahora
                             print(f"{VERDE}[RIEGO MANUAL] Válvula abierta desde la propia estación{RESET}")
-                            enviar(cliente, f"INICIAR_RIEGO#{ID_ESTACION}")
+                            enviar_a_central(cliente, f"INICIAR_RIEGO#{ID_ESTACION}")
                     elif comando_manual == "FIN_RIEGO":
                         if regando:
                             volumen += CAUDAL / 60 * (ahora - t_ultimo)
-                            enviar(cliente, f"METRICAS#{ID_ESTACION}#{CAUDAL}#{round(volumen, 2)}")
+                            enviar_a_central(cliente, f"METRICAS#{ID_ESTACION}#{CAUDAL}#{round(volumen, 2)}")
                             print(f"{AZUL}[RIEGO MANUAL] Válvula cerrada. Total regado: {round(volumen, 2)} L{RESET}")
                             regando = False
-                            enviar(cliente, f"FIN_RIEGO#{ID_ESTACION}")
+                            enviar_a_central(cliente, f"FIN_RIEGO#{ID_ESTACION}")
                         else:
                             print(f"{AMARILLO}[AVISO] No hay riego en curso para detener{RESET}")
                 except queue.Empty:
@@ -209,7 +273,14 @@ def WM_WS_E(args):
                 if regando and ahora - t_metrica >= 1.0:
                     volumen += CAUDAL / 60 * (ahora - t_ultimo)
                     t_ultimo = t_metrica = ahora
-                    enviar(cliente, f"METRICAS#{ID_ESTACION}#{CAUDAL}#{round(volumen, 2)}")
+                    enviar_a_central(cliente, f"METRICAS#{ID_ESTACION}#{CAUDAL}#{round(volumen, 2)}")
+
+                # --- Latido cifrado (contratos, apartado 6.5) ---
+                #Aunque no estemos regando, la Central recibe algo cifrado cada 5 s: así detecta una clave alterada
+                #en cualquier momento y ve la recuperación en cuanto la clave vuelve a ser la buena
+                if clave and ahora - t_latido >= INTERVALO_LATIDO:
+                    t_latido = ahora
+                    enviar_a_central(cliente, f"LATIDO#{ID_ESTACION}")
 
         except ConnectionRefusedError:
             print("[ERROR] El Monitor no está disponible. Reintentando...")
@@ -218,8 +289,11 @@ def WM_WS_E(args):
         finally:
             cliente.close()
             # Reiniciar variables de estado para la reconexión
-            regando = False 
+            regando = False
             bloqueada = False
+            # la clave nos la volverá a dar el Monitor al reconectar (si está autenticado)
+            clave = None
+            clave_guardada = None
             time.sleep(2)
 
 if __name__ == "__main__":

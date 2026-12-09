@@ -243,12 +243,17 @@ Igual que en la Release 1, más:
 
 | Mensaje | Sentido | Significado |
 | :-- | :-- | :-- |
-| `CLAVE#<id>#<clave>` | Monitor → Engine | Clave para cifrar y descifrar |
-| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada, baja o conexión perdida: cierra la válvula si regaba y no opera |
+| `CLAVE#<id>#<clave>` | Monitor → Engine | Clave para cifrar lo que manda a Central. Se envía tras cada `AUTH_OK` y cuando el Engine se (re)conecta al Monitor |
+| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada o estación dada de baja: cierra la válvula si regaba y no opera |
 | `ERROR_CIFRADO#<id>` | Monitor → Engine | Central no entiende los mensajes: el Engine lo muestra |
 
-- El Engine cifra sus mensajes (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`, `LATIDO`…) y descifra las órdenes de Central.
+- El Engine cifra todo lo que va a Central (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`, `INICIAR_RIEGO`, `LATIDO`…).
   El Monitor cifra los suyos (`ESTADO`) y reenvía los del Engine sin tocarlos.
+- **Las órdenes de Central las descifra el Monitor** y se las pasa al Engine en claro, como en la Release 1
+  (`INICIAR_RIEGO`, `FIN_RIEGO`, `BLOQUEAR`, `ACTIVAR`). El enunciado solo pide que el Engine cifre lo que envía a Central,
+  y así el Engine no tiene que distinguir órdenes cifradas de las locales.
+- **Si se cae la conexión con Central no hay `SIN_CLAVE`**: el Engine conserva su clave y sigue regando, como en la
+  Release 1 (Central recupera el riego al volver). Al reconectar, el Monitor se autentica y le pasa la clave nueva con `CLAVE`.
 - Menú del Engine: opción nueva **"Alterar la clave"** (la cambia solo en el Engine), para probar el caso de la guía.
   Otra opción la restaura.
 - La comunicación Monitor ↔ Engine es local (mismo PC) y va en claro.
@@ -257,6 +262,11 @@ Igual que en la Release 1, más:
 
 Sin cambios, salvo la IP para la auditoría: cada mensaje lleva la cabecera de Kafka `ip` con la IP del equipo del operario
 (argumento `--ip`, porque dentro de Docker la IP detectada es la del contenedor). No se cifra.
+
+- **Hecho en el FO (Aitana):** `--ip` o `FO_IP`; si no se indica, el FO la detecta (en Docker saldría la del contenedor).
+  Probado con Kafka: la cabecera llega en todos los mensajes.
+- **Falta en Central (David):** leerla en `iniciar_kafka` y pasarla a la auditoría. Las cabeceras son una lista de parejas
+  `(nombre, bytes)`: `ip = dict(mensaje.headers or []).get("ip", b"").decode() or None`.
 
 ## 9. API_Central (David)
 
@@ -347,3 +357,11 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 5. **Un solo certificado para Registry y Central.** El Registry lo lee de `CERT_FILE`/`KEY_FILE` y el Monitor de `CA_CERT`
    (por defecto `certs/servidor.*`); Central de `TLS_CERT`/`TLS_KEY` (`certs/central.*`). Aitana cambia los valores por
    defecto del Registry y del Monitor a `certs/central.crt` y `certs/central.key`, los que crea `scripts/generar_certificado.sh`.
+   **Hecho (Aitana).**
+6. **API_Central falla si no existe la tabla `estaciones` (David).** La crea Central (`db_manager.iniciar_bd`), pero
+   API_Central consulta `estaciones` en `PUT /clima` y `GET /estaciones`. Con una BD nueva, si API_Central arranca antes
+   que Central (o Central está caída), todo responde `503` ("no such table: estaciones"). Propuesta: crear también
+   `estaciones` (y `operarios`, `riegos`) con `CREATE TABLE IF NOT EXISTS` al arrancar API_Central, o pasar su creación
+   a `bd_compartida.crear_tablas_compartidas`. Resiliencia: un componente caído no debe tumbar a los demás.
+7. **WM_W cancela la alerta de una WS que se quita del fichero de ciudades (Aitana).** Manda su última lectura buena
+   con `alerta: false` (API_Central solo cambia la alerta con una lectura completa). Probado con API_Central real.
