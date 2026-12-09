@@ -35,7 +35,7 @@ contexto_tls = None
 
 #Sesión de cada conexión autenticada, usando el propio socket como índice. Así cada hilo encuentra los datos de
 #su estación sin tener que pasarlos de función en función. Se borra al cerrarse la conexión. Cada sesión guarda:
-#  id: estación autenticada   clave: su clave de cifrado   direccion: (ip, puerto)
+#  id: estación autenticada   clave: su clave de cifrado (None si se ha revocado)   direccion: (ip, puerto)
 #  incidencia: True mientras no nos entendemos con la estación por la clave (ERROR_CIFRADO)
 sesiones = {}
 
@@ -43,6 +43,12 @@ sesiones = {}
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
 class EstacionInalcanzable(ConnectionError):
+    pass
+
+
+#Excepción que usamos cuando llega un mensaje cifrado de una estación cuya clave se ha revocado:
+#no tenemos con qué descifrarlo y, además, no debemos atenderlo hasta que se autentique de nuevo
+class ClaveRevocada(Exception):
     pass
 #########################################################################
 # TLS
@@ -70,6 +76,9 @@ def cifrar_mensaje(conexion, mensaje):
     #Si la estación ya está autenticada, ciframos con su clave. Si no (o es un mensaje que va en claro), se envía tal cual
     sesion = sesiones.get(conexion)
     if sesion and not va_en_claro(mensaje):
+        if sesion["clave"] is None:
+            #con la clave revocada no se le envía nada (y menos en claro) hasta que se autentique de nuevo
+            raise ClaveRevocada(f"La estación {sesion['id']} tiene la clave revocada")
         return cifrado.cifrar(sesion["clave"], mensaje)
     return mensaje
 
@@ -79,6 +88,8 @@ def descifrar_mensaje(conexion, mensaje):
     #Si no se puede (clave distinta o mensaje alterado) cifrado.descifrar lanza ClaveIncorrecta
     sesion = sesiones.get(conexion)
     if sesion and not va_en_claro(mensaje):
+        if sesion["clave"] is None:
+            raise ClaveRevocada(f"La estación {sesion['id']} tiene la clave revocada")
         mensaje = cifrado.descifrar(sesion["clave"], mensaje)
         #se ha descifrado bien: si había una incidencia con la clave, ya está resuelta
         cerrar_incidencia_cifrado(conexion)
@@ -88,7 +99,8 @@ def descifrar_mensaje(conexion, mensaje):
 def abrir_incidencia_cifrado(conexion, motivo):
     #Solo se muestra y se audita el cambio: si la incidencia ya estaba abierta no repetimos el aviso en cada mensaje
     sesion = sesiones.get(conexion)
-    if sesion and not sesion["incidencia"]:
+    #con la clave revocada no hay incidencia que avisar: ya sabemos que no hay clave
+    if sesion and sesion["clave"] and not sesion["incidencia"]:
         sesion["incidencia"] = True
         print(f"{ROJO}[CIFRADO] Imposible conectar con WS {sesion['id']}. Mensajes no comprensibles ({motivo}){RESET}")
         auditar(sesion["id"], sesion["direccion"], "ERROR_CIFRADO", "ERROR", f"Mensajes no comprensibles: {motivo}")
@@ -299,6 +311,8 @@ def manejar_hilo(conexion, direccion):
                 pass
             except cifrado.ClaveIncorrecta:
                 mensaje_no_comprensible(direccion, conexion, buzon_salida)
+            except ClaveRevocada as e:
+                print(f"{AMARILLO}[REVOCADA] Mensaje ignorado: {e}. Debe autenticarse de nuevo{RESET}")
             except (ValueError, IndexError) as e:
                 print(f"[ERROR DE PROTOCOLO] {e}")
                 conexion.send(common.protocol.NACK)
@@ -317,6 +331,8 @@ def manejar_hilo(conexion, direccion):
                 despachar_orden(orden, direccion, conexion, buzon_salida)
             except queue.Empty:
                 pass
+            except ClaveRevocada as e:
+                print(f"{AMARILLO}[REVOCADA] Orden no enviada: {e}{RESET}")
             except OSError as e:
                 #la estación no acusó una orden o se cortó la conexión: salimos por el finally
                 print(f"[ESTACIÓN INALCANZABLE] {e}")
@@ -354,6 +370,8 @@ def despachar_orden(orden, direccion, conexion, buzon):
         pendientes = bloquear(id_est, conexion)
     elif accion == "ACTIVAR":
         pendientes = activar(id_est, conexion)
+    elif accion == "REVOCAR":
+        pendientes = revocar(id_est, conexion)
     else:
         print(f"[ORDEN DESCONOCIDA] {orden}")
         return
@@ -372,6 +390,9 @@ def procesar_pendientes(pendientes, direccion, conexion, buzon):
             mensaje = descifrar_mensaje(conexion, mensaje)
         except cifrado.ClaveIncorrecta:
             mensaje_no_comprensible(direccion, conexion, buzon)
+            continue
+        except ClaveRevocada as e:
+            print(f"{AMARILLO}[REVOCADA] Mensaje ignorado: {e}. Debe autenticarse de nuevo{RESET}")
             continue
         tratar_mensaje_estacion(mensaje, direccion, conexion, buzon)
 
@@ -854,6 +875,11 @@ def activar(id_estacion, conexion):
     if db_manager.obtener_estado(id_estacion) != "PARADA":
         print(f"[ACTIVAR] La estación {id_estacion} no está bloqueada")
         return pendientes
+    # Una estación con la clave revocada solo vuelve al servicio autenticándose de nuevo desde su menú
+    sesion = sesiones.get(conexion)
+    if sesion and sesion["clave"] is None:
+        print(f"[ACTIVAR] La estación {id_estacion} tiene la clave revocada: debe autenticarse de nuevo")
+        return pendientes
 
     if comprobar_ack(conexion, f"ACTIVAR#{id_estacion}", pendientes):
         db_manager.desbloquear_estacion(id_estacion)
@@ -862,6 +888,38 @@ def activar(id_estacion, conexion):
     else:
         print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
         raise EstacionInalcanzable(f"La estación {id_estacion} no acusó ACTIVAR")
+    return pendientes
+
+
+def revocar(id_estacion, conexion):
+    pendientes = []
+    sesion = sesiones.get(conexion)
+    if not sesion or sesion["clave"] is None:
+        print(f"[REVOCAR] La estación {id_estacion} no tiene una clave activa (no se ha autenticado o ya está revocada)")
+        return pendientes
+
+    # Leemos ANTES de cambiar el estado: poner_fuera_de_servicio borra el operario
+    estado = db_manager.obtener_estado(id_estacion)
+    operario = db_manager.obtener_operario(id_estacion)
+
+    # REVOCAR va cifrado con la clave que se va a revocar: así la estación sabe que es Central quien lo manda
+    acusado = comprobar_ack(conexion, f"REVOCAR#{id_estacion}", pendientes)
+
+    # La revocación se aplica aunque la estación no la acuse: si no, bastaría con no contestar para conservar la clave
+    sesion["clave"] = None
+    sesion["incidencia"] = False
+    db_manager.revocar_clave(id_estacion)
+    riego = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_REVOCACION)
+    db_manager.poner_fuera_de_servicio(id_estacion)
+    detalle = f" Riego cortado: {texto_resumen(riego)}." if riego else ""
+    print(f"[REVOCAR] Clave de la estación {id_estacion} revocada: queda fuera de servicio hasta que se autentique de nuevo")
+    auditar("CENTRAL", None, "REVOCACION", "OK", f"Clave de la estación {id_estacion} revocada: fuera de servicio.{detalle}")
+    if estado == "REGANDO" and operario:
+        notificar_operario(f"ERROR#{operario}#Riego interrumpido por CENTRAL: clave de la estación {id_estacion} revocada.{detalle}")
+
+    if not acusado:
+        print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
+        raise EstacionInalcanzable(f"La estación {id_estacion} no acusó REVOCAR")
     return pendientes
 
 
@@ -875,6 +933,7 @@ ACCIONES_MENU = {
     "3": "PETICION_PARADA",
     "4": "BLOQUEAR",
     "5": "ACTIVAR",
+    "6": "REVOCAR",
 }
 
 
@@ -910,6 +969,7 @@ def menu_central():
         print("3. Detener riego       (ID de estación, o * para todas)")
         print("4. Bloquear estación   (ID de estación, o * para todas)")
         print("5. Activar estación    (ID de estación, o * para todas)")
+        print("6. Revocar clave       (ID de estación, o * para todas)")
         print("========================================")
 
         opcion = input("Selecciona una opción:\n").strip()
@@ -918,7 +978,7 @@ def menu_central():
             case "1":
                 panel.mostrar_panel()
                 
-            case "2" | "3" | "4" | "5":
+            case "2" | "3" | "4" | "5" | "6":
                 id_estacion = input("ID de la estación (* = todas las conectadas): ").strip()
                 orden_menu(ACCIONES_MENU[opcion], id_estacion)
 

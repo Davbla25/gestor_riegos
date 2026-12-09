@@ -12,6 +12,7 @@ MOTIVO_BLOQUEO = "BLOQUEO"              #CENTRAL ha puesto la estación fuera de
 MOTIVO_DESCONEXION = "DESCONEXION"      #se ha perdido la conexión con la estación
 MOTIVO_REINICIO = "REINICIO_CENTRAL"    #la central se reinició con el riego abierto
 MOTIVO_INTERRUMPIDO = "INTERRUMPIDO"    #la estación se registró de nuevo (o se abrió otro riego) con este abierto
+MOTIVO_REVOCACION = "REVOCACION"        #CENTRAL ha revocado la clave de cifrado de la estación
 
 def iniciar_bd():
     #Hacemos conexión con la base de datos, si no existe la creamos
@@ -285,6 +286,16 @@ def bloquear_estacion(id_estacion):
     conexion.commit()
     conexion.close()
 
+def poner_fuera_de_servicio(id_estacion):
+    #PARADA pero SIN marcar bloqueo_manual: es lo que pasa al revocar la clave. Cuando la estación se autentique
+    #de nuevo, registrar_estacion la deja DISPONIBLE (salvo que además la hubiera bloqueado la central)
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("UPDATE estaciones SET  estado = 'PARADA', operario_actual = NULL WHERE id = ?", (id_estacion,))
+    cursor.close()
+    conexion.commit()
+    conexion.close()
+
 def desbloquear_estacion(id_estacion):
     conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
@@ -365,6 +376,15 @@ def guardar_clave(id_estacion, clave):
     cursor.execute('''INSERT INTO claves (id_estacion, clave, revocada, actualizada) VALUES (?, ?, 0, ?)
         ON CONFLICT(id_estacion) DO UPDATE SET clave = excluded.clave, revocada = 0, actualizada = excluded.actualizada''',
         (id_estacion, clave, time.time()))
+    cursor.close()
+    conexion.commit()
+    conexion.close()
+
+def revocar_clave(id_estacion):
+    #Borra la clave de la estación y la marca como revocada. guardar_clave quita la marca en el siguiente AUTH correcto
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("UPDATE claves SET clave = NULL, revocada = 1, actualizada = ? WHERE id_estacion = ?", (time.time(), id_estacion))
     cursor.close()
     conexion.commit()
     conexion.close()
