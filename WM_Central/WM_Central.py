@@ -1,7 +1,11 @@
 import sys
+import os
 import socket
+import ssl
 import threading
 import common.protocol
+from common import auditoria
+from common import cifrado
 import db_manager
 from kafka import KafkaConsumer, KafkaProducer
 import queue
@@ -23,11 +27,40 @@ coleccion_buzones = {}
 #Variable donde guardamos el productor de Kafka
 productor_respuestas = None
 
+#Certificado y clave privada para el TLS con las estaciones (ver scripts/generar_certificado.sh)
+RUTA_CERTIFICADO = os.environ.get("TLS_CERT", "certs/central.crt")
+RUTA_CLAVE_TLS = os.environ.get("TLS_KEY", "certs/central.key")
+#Contexto TLS con el que se protegen las conexiones de las estaciones (None solo si se arranca con SIN_TLS=1)
+contexto_tls = None
+
 
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
 class EstacionInalcanzable(ConnectionError):
     pass
+#########################################################################
+# TLS
+#########################################################################
+def crear_contexto_tls():
+    #Contexto de servidor: presenta nuestro certificado y cifra toda la conexión con la estación.
+    #Así el token del AUTH y la clave que le devolvemos no viajan nunca en claro
+    contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    #No aceptamos versiones antiguas de TLS, que tienen fallos conocidos
+    contexto.minimum_version = ssl.TLSVersion.TLSv1_2
+    contexto.load_cert_chain(RUTA_CERTIFICADO, RUTA_CLAVE_TLS)
+    return contexto
+
+
+#########################################################################
+# Auditoría
+#########################################################################
+#Guarda un evento en la auditoría. direccion es la tupla (ip, puerto) del socket, o None si la orden sale de la Central.
+#Usamos la misma BD que db_manager para que los eventos estén junto al resto de datos
+def auditar(quien, direccion, accion, resultado, descripcion):
+    ip = direccion[0] if direccion else None
+    auditoria.registrar_evento(quien, ip, accion, resultado, descripcion, ruta_bd=db_manager.ruta_bd)
+
+
 #########################################################################
 # Utilidades para los resúmenes de riego
 #########################################################################
@@ -99,6 +132,20 @@ def WM_Central():
     puerto_escucha = int(sys.argv[1])
     ip_kafka = sys.argv[2]
 
+    #Sin certificado no arrancamos: el enunciado exige que la comunicación con las estaciones sea segura.
+    #SIN_TLS=1 solo sirve para pruebas en local, mientras el Monitor no tenga TLS
+    global contexto_tls
+    if os.environ.get("SIN_TLS") == "1":
+        print(f"{AMARILLO}[AVISO] Arrancando SIN TLS (SIN_TLS=1): solo para pruebas en local{RESET}")
+    else:
+        try:
+            contexto_tls = crear_contexto_tls()
+        except (OSError, ssl.SSLError) as e:
+            print(f"{ROJO}[ERROR] No se puede cargar el certificado TLS ({RUTA_CERTIFICADO}, {RUTA_CLAVE_TLS}): {e}{RESET}")
+            print("Genéralo con scripts/generar_certificado.sh o indica su ruta con TLS_CERT y TLS_KEY")
+            sys.exit(1)
+        print(f"[SISTEMA] TLS activado con el certificado {RUTA_CERTIFICADO}")
+
     #creamos el productor de kafka para contestar a los usuarios
     global productor_respuestas
     productor_respuestas = KafkaProducer(bootstrap_servers=[ip_kafka], value_serializer=lambda m: m.encode('utf-8'), max_block_ms=5000)
@@ -138,10 +185,20 @@ def manejar_hilo(conexion, direccion):
     #creamos una variable para guardar el id de la estación por si se corta la conexión
     id_estacion_actual = None
     try:
-        #vamos a establecer un tiempo limite de espera de un segundo y medio
-        conexion.settimeout(1.5)
         #para enterarnos si la estación desaparece sin cerrar el socket (corte de red, equipo apagado...)
         common.protocol.activar_keepalive(conexion)
+        if contexto_tls:
+            #Negociación TLS. Se hace aquí, en el hilo de la estación, y no en el accept(): así un cliente lento o
+            #que no habla TLS no deja bloqueadas a las demás. Damos 5 s porque por internet tarda más que un mensaje
+            conexion.settimeout(5)
+            try:
+                conexion = contexto_tls.wrap_socket(conexion, server_side=True)
+            except (ssl.SSLError, OSError) as e:
+                print(f"[TLS] Conexión de {direccion} rechazada: no ha completado la negociación TLS ({e})")
+                auditar(None, direccion, "ERROR", "ERROR", f"Conexión rechazada: negociación TLS fallida ({type(e).__name__})")
+                return
+        #vamos a establecer un tiempo limite de espera de un segundo y medio
+        conexion.settimeout(1.5)
         # Leemos el primer mensaje para el saludo inicial
         trama_inicial = common.protocol.leer_trama(conexion)
 
@@ -169,10 +226,14 @@ def manejar_hilo(conexion, direccion):
                     continue
                 #desempaquetamos la trama, devolvemos ACK y pasamos a analizar el mensaje
                 mensaje_recibido = common.protocol.desempaquetar(trama_recibida)
-                print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
+                if mensaje_recibido.startswith("AUTH#"):
+                    #el token es secreto: no se muestra por consola
+                    print(f"[MENSAJE de {direccion}]: AUTH#{mensaje_recibido.split('#')[1]}#***")
+                else:
+                    print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
                 conexion.send(common.protocol.ACK)
-                #guardamos el id de la estación si manda registro
-                if mensaje_recibido.startswith("REGISTRO#"):
+                #guardamos el id de la estación si manda registro o autenticación
+                if mensaje_recibido.startswith(("REGISTRO#", "AUTH#")):
                     argumentos = mensaje_recibido.split('#')
                     id_estacion_actual = argumentos[1]
                 tratar_mensaje_estacion(mensaje_recibido, direccion, conexion, buzon_salida)
@@ -216,6 +277,7 @@ def manejar_hilo(conexion, direccion):
                 riego = db_manager.cerrar_riego(id_estacion_actual, db_manager.MOTIVO_DESCONEXION)
                 db_manager.cambiar_estado_desconectada(id_estacion_actual)
                 coleccion_buzones.pop(id_estacion_actual, None)
+                auditar(id_estacion_actual, direccion, "CAMBIO_ESTADO", "ERROR", "Conexión perdida: pasa a DESCONECTADA")
                 if operario:
                     detalle = f" Regado hasta el corte: {texto_resumen(riego)}." if riego else ""
                     notificar_operario(f"ERROR#{operario}#Se ha perdido la conexión física con la estación {id_estacion_actual}.{detalle}")
@@ -284,6 +346,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                         print(f"[EMERGENCIA] ¡La estación {argumentos[1]} no ha confirmado el cierre de la válvula!")
 
                 print(f"[ALERTA] la estación {argumentos[1]} ha detectado una fuga")
+                auditar(argumentos[1], direccion, "FUGA", "ERROR", f"Fuga detectada (estado previo: {estado_previo})")
                 #Avisamos al operario al que le hemos cortado el riego y lanzamos la alerta general
                 if operario_afectado:
                     detalle = f" Regado hasta el corte: {texto_resumen(riego)}." if riego else ""
@@ -296,40 +359,44 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             id_estacion = argumentos[1]
             ubicacion = argumentos[2]
 
-            estado_previo = db_manager.obtener_estado(id_estacion)
             #comprobamos que la estación no está ya dada de alta para evitar duplicados
             if id_estacion in coleccion_buzones:
                 #comprobamos que no sea una estaión registrándose de nuevo
                 if buzon_salida == coleccion_buzones[id_estacion] : pass
                 else:
                     print(f"[ALERTA] Intento de registro duplicado. La estación {id_estacion} ya está conectada.")
+                    auditar(id_estacion, direccion, "ERROR", "ERROR", "Registro rechazado: ya hay una estación conectada con ese ID")
                     # Avisamos a la estación intrusa
                     comprobar_ack(conexion, "ERROR#ID de estación ya en uso", lista_pendientes)
                     # Levantamos un error de red para forzar a manejar_hilo a cerrar este socket intruso
                     raise ConnectionAbortedError(f"Intento de duplicar la estación {id_estacion}")
 
-             #Si se registra de nuevo con un riego abierto, el registro lo corta: lo cerramos para no perder lo regado
-            #(registrar_estacion sobrescribe la fila de la estación y borraría el operario y el volumen)
-            operario_previo = db_manager.obtener_operario(id_estacion)
-            riego_previo = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_INTERRUMPIDO)
- 
-            db_manager.registrar_estacion(id_estacion, ubicacion)
-            print(f"[REGISTRO]: anotada la estación {id_estacion} en {ubicacion}")
-            #Nos guardamos la cola en un diccionario para después poder acceder a ella desde Kafka y el menú
-            coleccion_buzones[argumentos[1]] = buzon_salida
-            if riego_previo and operario_previo:
-                notificar_operario(f"ERROR#{operario_previo}#La estación {id_estacion} se ha vuelto a registrar y ha interrumpido el riego. Regado: {texto_resumen(riego_previo)}.")
-            #si la central la había bloqueado, el registro la deja en PARADA en vez de DISPONIBLE
-            bloqueada = db_manager.obtener_estado(id_estacion) == "PARADA"
-            if estado_previo == "FUGA":
-                situacion = "sigue Fuera de Servicio" if bloqueada else "vuelve a estar DISPONIBLE"
-                notificar_operario(f"INFO#ALL#La avería en la estación {id_estacion} ha sido reparada y {situacion}.")
-            comprobar_ack(conexion, "Estación correctamente dada de alta en el sistema", lista_pendientes)
-            if bloqueada:
-                #la estación puede haberse reiniciado y no recordar el bloqueo, así que se lo repetimos
-                print(f"[REGISTRO] La estación {id_estacion} sigue bloqueada: le reenviamos el bloqueo")
-                if not comprobar_ack(conexion, f"BLOQUEAR#{id_estacion}", lista_pendientes):
-                    raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
+            dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
+                        "Estación correctamente dada de alta en el sistema")
+
+        #Autenticación con el token del Registry (sustituye al REGISTRO de la Release 1)
+        case "AUTH":
+            id_estacion = argumentos[1]
+            token = argumentos[2]
+            ubicacion, motivo = db_manager.comprobar_token(id_estacion, token)
+            #si el token es bueno, comprobamos que no haya otra conexión usando ya ese id
+            #(la misma conexión sí puede volver a autenticarse, por ejemplo tras una revocación)
+            if not motivo and id_estacion in coleccion_buzones and coleccion_buzones[id_estacion] is not buzon_salida:
+                motivo = "EN_USO"
+            if motivo:
+                print(f"[AUTENTICACIÓN] Rechazada la estación {id_estacion}: {motivo}")
+                auditar(id_estacion, direccion, "AUTENTICACION", "ERROR", f"Autenticación rechazada: {motivo}")
+                comprobar_ack(conexion, f"AUTH_KO#{id_estacion}#{motivo}", lista_pendientes)
+                #levantamos un error de red para que manejar_hilo cierre la conexión
+                raise ConnectionAbortedError(f"Autenticación rechazada para {id_estacion}: {motivo}")
+
+            #clave nueva en cada autenticación: si alguien tuviera la anterior, ya no le sirve
+            clave = cifrado.generar_clave()
+            db_manager.guardar_clave(id_estacion, clave)
+            print(f"[AUTENTICACIÓN] Estación {id_estacion} autenticada: le enviamos su clave de cifrado")
+            auditar(id_estacion, direccion, "AUTENTICACION", "OK", "Token válido: clave de cifrado nueva entregada")
+            dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
+                        f"AUTH_OK#{id_estacion}#{clave}")
 
         #Este caso se da si se pide iniciar el riego desde la propia estación
         case "INICIAR_RIEGO":
@@ -339,6 +406,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 db_manager.cambiar_estado_riego(argumentos[1])
                 #registramos el riego (no hay operario: lo ha iniciado la propia estación)
                 db_manager.abrir_riego(argumentos[1], "ESTACION")
+                auditar(argumentos[1], direccion, "RIEGO_INICIO", "OK", "Riego iniciado desde la propia estación")
                 if not comprobar_ack(conexion, "Inicio de riego correctamente anotado", lista_pendientes):
                     print(f"[ERROR DE CONEXIÓN] La estación {argumentos[1]} no responde")
 
@@ -359,6 +427,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                  #registramos el inicio del riego
                 db_manager.abrir_riego(argumentos[1], operario)
                 print(f"[RIEGO AUTORIZADO] la estación {argumentos[1]} ha iniciado con éxito")
+                auditar(argumentos[1], direccion, "RIEGO_INICIO", "OK", f"Riego iniciado a petición de {operario}")
                 if operario:
                     notificar_operario(f"INFO#{operario}#Riego iniciado con éxito")
 
@@ -373,6 +442,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 operario = db_manager.obtener_operario(id_est)
                 db_manager.cambiar_estado_disponible(id_est)
                 print(f"[RIEGO DENEGADO] la estación {id_est} deniega por el motivo: {motivo}")
+                auditar(id_est, direccion, "RIEGO_INICIO", "ERROR", f"Riego denegado por la estación: {motivo}")
                 if operario:
                     notificar_operario(f"ERROR#{operario}#No se pudo iniciar el riego, motivo: {motivo}")
 
@@ -384,6 +454,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                     #no hay ningún riego que continuar: la estación lo inició por su cuenta mientras no había conexión
                     db_manager.cambiar_estado_riego(argumentos[1])
                     db_manager.abrir_riego(argumentos[1], "ESTACION")
+                auditar(argumentos[1], direccion, "RIEGO_INICIO", "OK", "Riego recuperado tras una caída")
 
             #Guardamos en la BD para que no se pierdan
             db_manager.actualizar_metricas(argumentos[1], argumentos[2], argumentos[3])
@@ -403,6 +474,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 resumen = texto_resumen(riego) if riego else f"{db_manager.obtener_volumen(argumentos[1])} Litros consumidos"
                 print(f"[FIN_RIEGO] la estación: {argumentos[1]} nos avisa de que acaba de regar. Resumen: {resumen}")
                 db_manager.cambiar_estado_disponible(argumentos[1])
+                auditar(argumentos[1], direccion, "RIEGO_FIN", "OK", f"Riego finalizado. {resumen}")
                 if operario:
                     notificar_operario(f"INFO#{operario}#Riego finalizado con éxito. Resumen: {resumen}")
                 comprobar_ack(conexion, "Fin de riego correctamente anotado", lista_pendientes)
@@ -423,6 +495,34 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
             comprobar_ack(conexion, f"[ERROR DE MENSAJE] el mensaje: {mensaje}, no sigue la convención especificada", lista_pendientes)
     #Ahora tratamos las posibles tramas olvidadas
     procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
+
+
+#Da de alta la estación en Central (con REGISTRO o tras un AUTH correcto) y le contesta con el mensaje respuesta
+def dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes, respuesta):
+    estado_previo = db_manager.obtener_estado(id_estacion)
+    #Si se registra de nuevo con un riego abierto, el registro lo corta: lo cerramos para no perder lo regado
+    #(registrar_estacion sobrescribe la fila de la estación y borraría el operario y el volumen)
+    operario_previo = db_manager.obtener_operario(id_estacion)
+    riego_previo = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_INTERRUMPIDO)
+
+    db_manager.registrar_estacion(id_estacion, ubicacion)
+    print(f"[REGISTRO]: anotada la estación {id_estacion} en {ubicacion}")
+    auditar(id_estacion, direccion, "CAMBIO_ESTADO", "OK", f"Registrada en {ubicacion}: pasa a {db_manager.obtener_estado(id_estacion)}")
+    #Nos guardamos la cola en un diccionario para después poder acceder a ella desde Kafka y el menú
+    coleccion_buzones[id_estacion] = buzon_salida
+    if riego_previo and operario_previo:
+        notificar_operario(f"ERROR#{operario_previo}#La estación {id_estacion} se ha vuelto a registrar y ha interrumpido el riego. Regado: {texto_resumen(riego_previo)}.")
+    #si la central la había bloqueado, el registro la deja en PARADA en vez de DISPONIBLE
+    bloqueada = db_manager.obtener_estado(id_estacion) == "PARADA"
+    if estado_previo == "FUGA":
+        situacion = "sigue Fuera de Servicio" if bloqueada else "vuelve a estar DISPONIBLE"
+        notificar_operario(f"INFO#ALL#La avería en la estación {id_estacion} ha sido reparada y {situacion}.")
+    comprobar_ack(conexion, respuesta, lista_pendientes)
+    if bloqueada:
+        #la estación puede haberse reiniciado y no recordar el bloqueo, así que se lo repetimos
+        print(f"[REGISTRO] La estación {id_estacion} sigue bloqueada: le reenviamos el bloqueo")
+        if not comprobar_ack(conexion, f"BLOQUEAR#{id_estacion}", lista_pendientes):
+            raise EstacionInalcanzable(f"La estación {id_estacion} no acusó BLOQUEAR")
 
 
 def tratar_mensaje_operario(mensaje):
@@ -640,6 +740,8 @@ def bloquear(id_estacion, conexion):
         #cerramos el riego (si lo había) guardando lo regado hasta el bloqueo
         riego = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_BLOQUEO)
         print(f"[BLOQUEO] La estación {id_estacion} está fuera de servicio")
+        detalle = f" Riego cortado: {texto_resumen(riego)}." if riego else ""
+        auditar("CENTRAL", None, "BLOQUEO", "OK", f"Estación {id_estacion} fuera de servicio.{detalle}")
         if estado == "REGANDO" and operario:
             detalle = f" Regado: {texto_resumen(riego)}." if riego else ""
             notificar_operario(f"ERROR#{operario}#Riego interrumpido por CENTRAL (estación fuera de servicio).{detalle}")
@@ -661,6 +763,7 @@ def activar(id_estacion, conexion):
     if comprobar_ack(conexion, f"ACTIVAR#{id_estacion}", pendientes):
         db_manager.desbloquear_estacion(id_estacion)
         print(f"[ACTIVAR] La estación {id_estacion} vuelve a estar disponible")
+        auditar("CENTRAL", None, "ACTIVACION", "OK", f"Estación {id_estacion} vuelve a estar DISPONIBLE")
     else:
         print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
         raise EstacionInalcanzable(f"La estación {id_estacion} no acusó ACTIVAR")

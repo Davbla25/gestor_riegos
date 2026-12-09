@@ -1,4 +1,6 @@
 import time
+import hashlib
+import hmac
 from common import bd_compartida
 
 #Ruta de la base de datos (variable de entorno DB_PATH). La comparten WM_Central, WM_Registry y API_Central
@@ -319,6 +321,50 @@ def cambiar_estado_fuga(id_estacion):
     conexion = bd_compartida.conectar(ruta_bd)
     cursor = conexion.cursor()
     cursor.execute("UPDATE estaciones SET  estado = 'FUGA', operario_actual = NULL WHERE id = ?", (id_estacion,))
+    cursor.close()
+    conexion.commit()
+    conexion.close()
+
+
+#########################################################################
+# Autenticación de las estaciones (Release 2)
+#########################################################################
+
+#Motivos de rechazo del AUTH (ver docs/contratos.md, apartado 6.1)
+AUTH_NO_REGISTRADA = "NO_REGISTRADA"
+AUTH_TOKEN_INVALIDO = "TOKEN_INVALIDO"
+AUTH_TOKEN_CADUCADO = "TOKEN_CADUCADO"
+
+def comprobar_token(id_estacion, token):
+    #Mira el token en la tabla credenciales, que escribe WM_Registry al dar de alta la estación.
+    #Devuelve (ubicacion, None) si el token es bueno, o (None, motivo) si no lo es
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute("SELECT ubicacion, hash_token, caduca FROM credenciales WHERE id_estacion = ?", (id_estacion,))
+    resultado = cursor.fetchone()
+    cursor.close()
+    conexion.close()
+
+    if not resultado:
+        return None, AUTH_NO_REGISTRADA
+    ubicacion, hash_guardado, caduca = resultado
+
+    #En la BD solo está el hash SHA-256 del token: calculamos el del token recibido y comparamos los dos.
+    #compare_digest tarda lo mismo acierte o falle, así no se puede adivinar el hash midiendo el tiempo de respuesta
+    hash_recibido = hashlib.sha256(token.encode('utf-8')).hexdigest()
+    if not hmac.compare_digest(hash_recibido, hash_guardado):
+        return None, AUTH_TOKEN_INVALIDO
+    if caduca < time.time():
+        return None, AUTH_TOKEN_CADUCADO
+    return ubicacion, None
+
+def guardar_clave(id_estacion, clave):
+    #Guarda la clave de cifrado nueva de la estación. Si tenía una anterior (o estaba revocada) se sustituye
+    conexion = bd_compartida.conectar(ruta_bd)
+    cursor = conexion.cursor()
+    cursor.execute('''INSERT INTO claves (id_estacion, clave, revocada, actualizada) VALUES (?, ?, 0, ?)
+        ON CONFLICT(id_estacion) DO UPDATE SET clave = excluded.clave, revocada = 0, actualizada = excluded.actualizada''',
+        (id_estacion, clave, time.time()))
     cursor.close()
     conexion.commit()
     conexion.close()

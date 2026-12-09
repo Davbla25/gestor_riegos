@@ -58,6 +58,14 @@ Nada de direcciones, claves ni tokens en el código: argumentos o variables de e
 **Certificados:** uno autofirmado para la nube, con la IP pública de AWS en el SAN, válido para el Registry y el socket de Central.
 La clave privada solo está en el servidor. El certificado público (`.crt`) lo llevan las WS para validar la conexión: **nunca `verify=False`**.
 
+- Se genera con `scripts/generar_certificado.sh <IP de AWS>`: crea `certs/central.crt` (público) y `certs/central.key` (privada, nunca en git).
+  Si cambia la IP pública de AWS, hay que generarlo de nuevo y repartir el `.crt`.
+- Central lo lee de `TLS_CERT` y `TLS_KEY` (por defecto `certs/central.crt` y `certs/central.key`). Sin certificado no arranca.
+  `SIN_TLS=1` lo arranca sin TLS, **solo para pruebas en local**.
+- En el Monitor basta con envolver el socket antes del `ENQ`:
+  `ssl.create_default_context(cafile="central.crt").wrap_socket(socket, server_hostname=<IP de Central>)`.
+  Así solo se acepta nuestro certificado, y además se comprueba que la IP está en el SAN.
+
 ## 4. Base de datos compartida
 
 SQLite en modo WAL y con `timeout=10` al conectar, porque la usan tres procesos. Cada tabla tiene **un único dueño que escribe**.
