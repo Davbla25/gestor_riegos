@@ -319,3 +319,12 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 
 1. Con alerta de clima y riego en curso: ¿esperar a que acabe solo o mandarle parar? (preguntar al profesor).
 2. Formato de `ciudades.txt` (apartado 10).
+3. **Quitar el `REGISTRO` sin token de Central (David).** Central sigue aceptando `REGISTRO#<id>#<ubicación>` de la
+   Release 1, que da de alta una WS sin pasar por el Registry: cualquiera se salta la autenticación. Incumple el
+   apartado 6.1 ("una WS sin autenticar no puede enviar ningún otro mensaje") y la guía (una WS no registrada debe
+   recibir la denegación). Se quita en cuanto el Monitor use `AUTH` (Aitana, en curso).
+4. **Cifrado de los mensajes (los dos).** Central ya entrega la clave en `AUTH_OK`, pero todavía no cifra ni descifra
+   las tramas (apartado 6.2). Hay que hacerlo a la vez en Central y en el Monitor/Engine: acordar cuándo para probarlo juntos.
+5. **Un solo certificado para Registry y Central.** El Registry lo lee de `CERT_FILE`/`KEY_FILE` y el Monitor de `CA_CERT`
+   (por defecto `certs/servidor.*`); Central de `TLS_CERT`/`TLS_KEY` (`certs/central.*`). Aitana cambia los valores por
+   defecto del Registry y del Monitor a `certs/central.crt` y `certs/central.key`, los que crea `scripts/generar_certificado.sh`.

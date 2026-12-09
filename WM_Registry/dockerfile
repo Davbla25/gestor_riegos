@@ -1,0 +1,21 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Dependencias primero, para aprovechar la caché de capas
+COPY WM_Registry/requirements.txt ./WM_Registry/
+RUN pip install --no-cache-dir -r WM_Registry/requirements.txt
+
+# Solo el código: así un .env o una clave que haya en la carpeta nunca acaba dentro de la imagen
+COPY common/ ./common/
+COPY WM_Registry/WM_Registry.py ./WM_Registry/
+
+WORKDIR /app/WM_Registry
+
+# Para que "from common import bd_compartida" funcione desde /app
+ENV PYTHONPATH=/app
+
+# El certificado, la clave privada, la API key y la ruta de la BD llegan por variables de entorno
+# (CERT_FILE, KEY_FILE, REGISTRY_API_KEY, DB_PATH): nada de eso va dentro de la imagen
+EXPOSE 8443
+ENTRYPOINT ["python", "-u", "WM_Registry.py"]
