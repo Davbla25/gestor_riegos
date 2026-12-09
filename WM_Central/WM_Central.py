@@ -91,8 +91,6 @@ def descifrar_mensaje(conexion, mensaje):
         if sesion["clave"] is None:
             raise ClaveRevocada(f"La estación {sesion['id']} tiene la clave revocada")
         mensaje = cifrado.descifrar(sesion["clave"], mensaje)
-        #se ha descifrado bien: si había una incidencia con la clave, ya está resuelta
-        cerrar_incidencia_cifrado(conexion)
     return mensaje
 
 
@@ -300,8 +298,8 @@ def manejar_hilo(conexion, direccion):
                     pass
                 else:
                     print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
-                #guardamos el id de la estación si manda registro o autenticación
-                if mensaje_recibido.startswith(("REGISTRO#", "AUTH#")):
+                #guardamos el id de la estación si manda la autenticación
+                if mensaje_recibido.startswith("AUTH#"):
                     argumentos = mensaje_recibido.split('#')
                     id_estacion_actual = argumentos[1]
                 tratar_mensaje_estacion(mensaje_recibido, direccion, conexion, buzon_salida)
@@ -417,9 +415,19 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
     #lista para guardar posibles tramas que se pierden al esperar un ACK
     lista_pendientes = []
 
+    #Una conexión sin autenticar solo puede enviar AUTH (docs/contratos.md, apartado 6.1).
+    #Así nadie puede dar de alta una estación ni mandar órdenes sin pasar por el token del Registry
+    sesion = sesiones.get(conexion)
+    if not sesion and accion != "AUTH":
+        print(f"{ROJO}[SEGURIDAD] Mensaje de {direccion} rechazado: la estación no se ha autenticado ({accion}){RESET}")
+        auditar(argumentos[1] if len(argumentos) > 1 else None, direccion, "AUTENTICACION", "ERROR",
+                f"Mensaje {accion} rechazado: la estación no se ha autenticado")
+        comprobar_ack(conexion, "ERROR#Estación no autenticada: envía AUTH antes que cualquier otro mensaje", lista_pendientes)
+        procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
+        return
+
     #Una estación autenticada solo puede hablar de sí misma: el id del mensaje debe ser el de su sesión.
     #(AUTH se deja pasar: es la propia autenticación y ya comprueba el id con el token)
-    sesion = sesiones.get(conexion)
     if sesion and accion != "AUTH" and (len(argumentos) < 2 or argumentos[1] != sesion["id"]):
         print(f"{ROJO}[SEGURIDAD] Mensaje de {sesion['id']} rechazado: habla en nombre de otra estación ({mensaje}){RESET}")
         auditar(sesion["id"], direccion, "ERROR", "ERROR", f"Mensaje {accion} rechazado: el id no es el de la estación autenticada")
@@ -428,9 +436,11 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
         return
 
     match accion:
-        #Latido del Engine cada 5 s. Si ha llegado hasta aquí es que se ha descifrado bien (ya se ha acusado con ACK)
+        #Latido del Engine cada 5 s. Si ha llegado hasta aquí es que se ha descifrado bien (ya se ha acusado con ACK).
+        #Solo el latido da por resuelta una incidencia de cifrado: si únicamente se ha alterado la clave del Engine, el
+        #Monitor sigue teniendo la buena y sus mensajes se descifran, pero eso no significa que el Engine esté bien
         case "LATIDO":
-            pass
+            cerrar_incidencia_cifrado(conexion)
 
         #La estación no puede descifrar lo que le manda Central
         case "ERROR_CIFRADO":
@@ -466,25 +476,6 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 notificar_operario(f"ALERTA#ALL#¡FUGA detectada en la estación {argumentos[1]}!")
             else:
                 print(f"[ESTADO] la estación {argumentos[1]} se encuentra en el estado: {argumentos[2]}")
-
-        case "REGISTRO":
-            id_estacion = argumentos[1]
-            ubicacion = argumentos[2]
-
-            #comprobamos que la estación no está ya dada de alta para evitar duplicados
-            if id_estacion in coleccion_buzones:
-                #comprobamos que no sea una estaión registrándose de nuevo
-                if buzon_salida == coleccion_buzones[id_estacion] : pass
-                else:
-                    print(f"[ALERTA] Intento de registro duplicado. La estación {id_estacion} ya está conectada.")
-                    auditar(id_estacion, direccion, "ERROR", "ERROR", "Registro rechazado: ya hay una estación conectada con ese ID")
-                    # Avisamos a la estación intrusa
-                    comprobar_ack(conexion, "ERROR#ID de estación ya en uso", lista_pendientes)
-                    # Levantamos un error de red para forzar a manejar_hilo a cerrar este socket intruso
-                    raise ConnectionAbortedError(f"Intento de duplicar la estación {id_estacion}")
-
-            dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
-                        "Estación correctamente dada de alta en el sistema")
 
         #Autenticación con el token del Registry (sustituye al REGISTRO de la Release 1)
         case "AUTH":
@@ -613,7 +604,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
     procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
 
 
-#Da de alta la estación en Central (con REGISTRO o tras un AUTH correcto) y le contesta con el mensaje respuesta
+#Da de alta la estación en Central tras un AUTH correcto y le contesta con el mensaje respuesta (AUTH_OK)
 def dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes, respuesta):
     estado_previo = db_manager.obtener_estado(id_estacion)
     #Si se registra de nuevo con un riego abierto, el registro lo corta: lo cerramos para no perder lo regado
