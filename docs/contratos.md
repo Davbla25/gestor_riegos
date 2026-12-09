@@ -225,6 +225,8 @@ Estos mensajes van sin cifrado simétrico, porque todavía no hay clave (los pro
   1. Si regaba, cierra el riego (motivo `BAJA`) y avisa al operario.
   2. Envía `BAJA#<id>`, borra su clave y la quita de `estaciones` (el histórico de `riegos` se conserva). Lo audita.
   3. Cierra la conexión.
+- Si la WS dada de baja no está conectada, Central solo la borra de `estaciones` y de `claves`, y lo audita.
+- Con la clave revocada no se le puede enviar `BAJA` cifrado: Central cierra la conexión sin mensaje.
 - El Monitor muestra "Estación dada de baja en el sistema", envía `SIN_CLAVE` al Engine y **no** se reconecta solo.
 - Un token que caduca con la WS conectada **no** la desconecta: el token solo se comprueba al autenticarse.
 
@@ -274,14 +276,20 @@ HTTP en el puerto 8000. Responde JSON y permite CORS (la llama el navegador desd
 
 | Ruta | Devuelve |
 | :-- | :-- |
-| `GET /estaciones` | Lista: `id`, `ubicacion`, `estado`, `operario`, `caudal`, `volumen`, `registrada`, `token` (`VIGENTE`/`CADUCADO`/`SIN_TOKEN`), `clave` (`ACTIVA`/`REVOCADA`/`SIN_CLAVE`), `alerta_clima`, `incidencia` |
+| `GET /estaciones` | Lista: `id`, `ubicacion`, `estado`, `operario`, `caudal`, `volumen`, `registrada`, `token` (`VIGENTE`/`CADUCADO`/`SIN_TOKEN`), `token_caduca` (ISO), `clave` (`ACTIVA`/`REVOCADA`/`SIN_CLAVE`), `alerta_clima`, `incidencia` |
 | `GET /estaciones/{id}` | Lo mismo de una WS |
 | `GET /operarios` | `id`, `nombre` |
-| `GET /riegos?en_curso=1` | Riegos en curso (sin el filtro, el histórico): `id_estacion`, `operario`, `inicio`, `volumen` |
+| `GET /riegos?en_curso=1` | Riegos en curso (sin el filtro, el histórico, el más reciente primero): `id_estacion`, `operario`, `inicio`, `fin`, `volumen`, `motivo_fin` (fechas en ISO) |
 | `GET /clima` | Por WS: `ciudad`, `temperatura`, `condicion`, `alerta`, `disponible`, `mensaje`, `actualizado` |
 | `GET /eventos?ultimos=50` | Últimos eventos de la auditoría (mensajes, errores y alertas para el Front) |
 
 Nunca devuelve tokens ni claves, solo su estado.
+
+- En `/estaciones` salen también las WS dadas de alta en el Registry que aún no se han autenticado: `estado` es `null`.
+- `incidencia` es `true` si el último evento `ERROR_CIFRADO` de la WS en la auditoría es un error y la WS está conectada.
+- `/riegos` y `/eventos` aceptan `?ultimos=N` (1 a 500, por defecto 100); fuera de rango: `400`.
+- Errores siempre en JSON (`{"error": "..."}`): `404` ruta o WS inexistente, `405` método no permitido,
+  `503` si la BD no está disponible (por ejemplo, si Central aún no ha creado sus tablas).
 
 **Escritura** (cabecera `X-API-Key` con `API_CENTRAL_KEY`; sin ella: `401`):
 
@@ -329,18 +337,15 @@ Visibles en la WS: "Imposible conectar con WM_Central.", "WM_Registry no respond
 
 1. Con alerta de clima y riego en curso: ¿esperar a que acabe solo o mandarle parar? (preguntar al profesor).
 2. Formato de `ciudades.txt` (apartado 10).
-3. **Quitar el `REGISTRO` sin token de Central (David).** Central sigue aceptando `REGISTRO#<id>#<ubicación>` de la
-   Release 1, que da de alta una WS sin pasar por el Registry: cualquiera se salta la autenticación. Incumple el
-   apartado 6.1 ("una WS sin autenticar no puede enviar ningún otro mensaje") y la guía (una WS no registrada debe
-   recibir la denegación). **El Monitor ya usa `AUTH`: se puede quitar.** También para salir de `FUGA` (antes mandaba
-   `REGISTRO`), ahora se autentica de nuevo con su token, que en Central pasa por el mismo `dar_de_alta`.
+3. **Hecho (David): Central ya no acepta `REGISTRO`.** Daba de alta una WS sin pasar por el Registry. Ahora, a una
+   conexión sin autenticar solo le admite `AUTH`; a lo demás responde `ERROR#Estación no autenticada: envía AUTH antes
+   que cualquier otro mensaje` y lo audita. Para salir de `FUGA` la WS se autentica de nuevo con su token.
 4. **Cifrado de los mensajes: falta el lado de la WS (Aitana).** Central ya lo tiene hecho (commit `9df2956`): cifra y
    descifra todas las tramas tras `AUTH_OK`, envía y recibe `ERROR_CIFRADO`, muestra y audita la incidencia y su
    recuperación, acepta el `LATIDO` y rechaza los mensajes con un id que no es el de la sesión. Falta el Monitor y el
    Engine (apartados 6.2, 6.3, 6.5 y 7); en cuanto estén, lo probamos juntos.
-   Detalle a revisar entonces: Central da la incidencia por resuelta con **cualquier** mensaje que descifre bien, y el
-   apartado 6.5 dice que la resuelve el `LATIDO`. Si solo se altera la clave del Engine, un `ESTADO` del Monitor (que
-   sigue teniendo la clave buena) la cerraría y el siguiente latido la volvería a abrir.
+   **Hecho (David):** solo un `LATIDO` descifrado bien (o una nueva autenticación) cierra la incidencia. Antes la
+   cerraba cualquier mensaje descifrado: con solo la clave del Engine alterada, un `ESTADO` del Monitor la cerraba.
 5. **Un solo certificado para Registry y Central.** El Registry lo lee de `CERT_FILE`/`KEY_FILE` y el Monitor de `CA_CERT`
    (por defecto `certs/servidor.*`); Central de `TLS_CERT`/`TLS_KEY` (`certs/central.*`). Aitana cambia los valores por
    defecto del Registry y del Monitor a `certs/central.crt` y `certs/central.key`, los que crea `scripts/generar_certificado.sh`.

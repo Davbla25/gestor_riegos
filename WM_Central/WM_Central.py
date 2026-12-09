@@ -35,14 +35,25 @@ contexto_tls = None
 
 #Sesión de cada conexión autenticada, usando el propio socket como índice. Así cada hilo encuentra los datos de
 #su estación sin tener que pasarlos de función en función. Se borra al cerrarse la conexión. Cada sesión guarda:
-#  id: estación autenticada   clave: su clave de cifrado   direccion: (ip, puerto)
+#  id: estación autenticada   clave: su clave de cifrado (None si se ha revocado)   direccion: (ip, puerto)
 #  incidencia: True mientras no nos entendemos con la estación por la clave (ERROR_CIFRADO)
 sesiones = {}
+
+#Cada cuántos segundos revisa Central lo que cambian otros procesos en la BD compartida (bajas del Registry)
+INTERVALO_VIGILANCIA = 1
+#Estaciones a las que ya se ha mandado la orden de baja, para no repetirla mientras su hilo la ejecuta
+bajas_en_curso = set()
 
 
 #Excepción que usamos cuando una estación no acusa recibo de una ORDEN (iniciar, parar, bloquear, activar).
 #Hereda de ConnectionError para que el bucle de la estación la trate como una conexión perdida y salga por el finally
 class EstacionInalcanzable(ConnectionError):
+    pass
+
+
+#Excepción que usamos cuando llega un mensaje cifrado de una estación cuya clave se ha revocado:
+#no tenemos con qué descifrarlo y, además, no debemos atenderlo hasta que se autentique de nuevo
+class ClaveRevocada(Exception):
     pass
 #########################################################################
 # TLS
@@ -70,6 +81,9 @@ def cifrar_mensaje(conexion, mensaje):
     #Si la estación ya está autenticada, ciframos con su clave. Si no (o es un mensaje que va en claro), se envía tal cual
     sesion = sesiones.get(conexion)
     if sesion and not va_en_claro(mensaje):
+        if sesion["clave"] is None:
+            #con la clave revocada no se le envía nada (y menos en claro) hasta que se autentique de nuevo
+            raise ClaveRevocada(f"La estación {sesion['id']} tiene la clave revocada")
         return cifrado.cifrar(sesion["clave"], mensaje)
     return mensaje
 
@@ -79,16 +93,17 @@ def descifrar_mensaje(conexion, mensaje):
     #Si no se puede (clave distinta o mensaje alterado) cifrado.descifrar lanza ClaveIncorrecta
     sesion = sesiones.get(conexion)
     if sesion and not va_en_claro(mensaje):
+        if sesion["clave"] is None:
+            raise ClaveRevocada(f"La estación {sesion['id']} tiene la clave revocada")
         mensaje = cifrado.descifrar(sesion["clave"], mensaje)
-        #se ha descifrado bien: si había una incidencia con la clave, ya está resuelta
-        cerrar_incidencia_cifrado(conexion)
     return mensaje
 
 
 def abrir_incidencia_cifrado(conexion, motivo):
     #Solo se muestra y se audita el cambio: si la incidencia ya estaba abierta no repetimos el aviso en cada mensaje
     sesion = sesiones.get(conexion)
-    if sesion and not sesion["incidencia"]:
+    #con la clave revocada no hay incidencia que avisar: ya sabemos que no hay clave
+    if sesion and sesion["clave"] and not sesion["incidencia"]:
         sesion["incidencia"] = True
         print(f"{ROJO}[CIFRADO] Imposible conectar con WS {sesion['id']}. Mensajes no comprensibles ({motivo}){RESET}")
         auditar(sesion["id"], sesion["direccion"], "ERROR_CIFRADO", "ERROR", f"Mensajes no comprensibles: {motivo}")
@@ -205,6 +220,10 @@ def WM_Central():
     hilo_kafka = threading.Thread(target=iniciar_kafka, args=(ip_kafka,), daemon=True)
     hilo_kafka.start()
 
+    #hilo que revisa cada segundo la BD compartida (bajas en el Registry)
+    hilo_vigilancia = threading.Thread(target=vigilar_bd, daemon=True)
+    hilo_vigilancia.start()
+
     #Creamos un socket servidor usando AF_INET y SOCK_STREAM
     servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     #Habilitamos la opción de poder reutilizar un puerto por si relanzamos varias veces la central
@@ -288,8 +307,8 @@ def manejar_hilo(conexion, direccion):
                     pass
                 else:
                     print(f"[MENSAJE de {direccion}]: {mensaje_recibido}")
-                #guardamos el id de la estación si manda registro o autenticación
-                if mensaje_recibido.startswith(("REGISTRO#", "AUTH#")):
+                #guardamos el id de la estación si manda la autenticación
+                if mensaje_recibido.startswith("AUTH#"):
                     argumentos = mensaje_recibido.split('#')
                     id_estacion_actual = argumentos[1]
                 tratar_mensaje_estacion(mensaje_recibido, direccion, conexion, buzon_salida)
@@ -299,6 +318,8 @@ def manejar_hilo(conexion, direccion):
                 pass
             except cifrado.ClaveIncorrecta:
                 mensaje_no_comprensible(direccion, conexion, buzon_salida)
+            except ClaveRevocada as e:
+                print(f"{AMARILLO}[REVOCADA] Mensaje ignorado: {e}. Debe autenticarse de nuevo{RESET}")
             except (ValueError, IndexError) as e:
                 print(f"[ERROR DE PROTOCOLO] {e}")
                 conexion.send(common.protocol.NACK)
@@ -317,6 +338,8 @@ def manejar_hilo(conexion, direccion):
                 despachar_orden(orden, direccion, conexion, buzon_salida)
             except queue.Empty:
                 pass
+            except ClaveRevocada as e:
+                print(f"{AMARILLO}[REVOCADA] Orden no enviada: {e}{RESET}")
             except OSError as e:
                 #la estación no acusó una orden o se cortó la conexión: salimos por el finally
                 print(f"[ESTACIÓN INALCANZABLE] {e}")
@@ -354,6 +377,10 @@ def despachar_orden(orden, direccion, conexion, buzon):
         pendientes = bloquear(id_est, conexion)
     elif accion == "ACTIVAR":
         pendientes = activar(id_est, conexion)
+    elif accion == "REVOCAR":
+        pendientes = revocar(id_est, conexion)
+    elif accion == "BAJA":
+        pendientes = dar_de_baja(id_est, conexion)
     else:
         print(f"[ORDEN DESCONOCIDA] {orden}")
         return
@@ -372,6 +399,9 @@ def procesar_pendientes(pendientes, direccion, conexion, buzon):
             mensaje = descifrar_mensaje(conexion, mensaje)
         except cifrado.ClaveIncorrecta:
             mensaje_no_comprensible(direccion, conexion, buzon)
+            continue
+        except ClaveRevocada as e:
+            print(f"{AMARILLO}[REVOCADA] Mensaje ignorado: {e}. Debe autenticarse de nuevo{RESET}")
             continue
         tratar_mensaje_estacion(mensaje, direccion, conexion, buzon)
 
@@ -396,9 +426,19 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
     #lista para guardar posibles tramas que se pierden al esperar un ACK
     lista_pendientes = []
 
+    #Una conexión sin autenticar solo puede enviar AUTH (docs/contratos.md, apartado 6.1).
+    #Así nadie puede dar de alta una estación ni mandar órdenes sin pasar por el token del Registry
+    sesion = sesiones.get(conexion)
+    if not sesion and accion != "AUTH":
+        print(f"{ROJO}[SEGURIDAD] Mensaje de {direccion} rechazado: la estación no se ha autenticado ({accion}){RESET}")
+        auditar(argumentos[1] if len(argumentos) > 1 else None, direccion, "AUTENTICACION", "ERROR",
+                f"Mensaje {accion} rechazado: la estación no se ha autenticado")
+        comprobar_ack(conexion, "ERROR#Estación no autenticada: envía AUTH antes que cualquier otro mensaje", lista_pendientes)
+        procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
+        return
+
     #Una estación autenticada solo puede hablar de sí misma: el id del mensaje debe ser el de su sesión.
     #(AUTH se deja pasar: es la propia autenticación y ya comprueba el id con el token)
-    sesion = sesiones.get(conexion)
     if sesion and accion != "AUTH" and (len(argumentos) < 2 or argumentos[1] != sesion["id"]):
         print(f"{ROJO}[SEGURIDAD] Mensaje de {sesion['id']} rechazado: habla en nombre de otra estación ({mensaje}){RESET}")
         auditar(sesion["id"], direccion, "ERROR", "ERROR", f"Mensaje {accion} rechazado: el id no es el de la estación autenticada")
@@ -407,9 +447,11 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
         return
 
     match accion:
-        #Latido del Engine cada 5 s. Si ha llegado hasta aquí es que se ha descifrado bien (ya se ha acusado con ACK)
+        #Latido del Engine cada 5 s. Si ha llegado hasta aquí es que se ha descifrado bien (ya se ha acusado con ACK).
+        #Solo el latido da por resuelta una incidencia de cifrado: si únicamente se ha alterado la clave del Engine, el
+        #Monitor sigue teniendo la buena y sus mensajes se descifran, pero eso no significa que el Engine esté bien
         case "LATIDO":
-            pass
+            cerrar_incidencia_cifrado(conexion)
 
         #La estación no puede descifrar lo que le manda Central
         case "ERROR_CIFRADO":
@@ -445,25 +487,6 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
                 notificar_operario(f"ALERTA#ALL#¡FUGA detectada en la estación {argumentos[1]}!")
             else:
                 print(f"[ESTADO] la estación {argumentos[1]} se encuentra en el estado: {argumentos[2]}")
-
-        case "REGISTRO":
-            id_estacion = argumentos[1]
-            ubicacion = argumentos[2]
-
-            #comprobamos que la estación no está ya dada de alta para evitar duplicados
-            if id_estacion in coleccion_buzones:
-                #comprobamos que no sea una estaión registrándose de nuevo
-                if buzon_salida == coleccion_buzones[id_estacion] : pass
-                else:
-                    print(f"[ALERTA] Intento de registro duplicado. La estación {id_estacion} ya está conectada.")
-                    auditar(id_estacion, direccion, "ERROR", "ERROR", "Registro rechazado: ya hay una estación conectada con ese ID")
-                    # Avisamos a la estación intrusa
-                    comprobar_ack(conexion, "ERROR#ID de estación ya en uso", lista_pendientes)
-                    # Levantamos un error de red para forzar a manejar_hilo a cerrar este socket intruso
-                    raise ConnectionAbortedError(f"Intento de duplicar la estación {id_estacion}")
-
-            dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes,
-                        "Estación correctamente dada de alta en el sistema")
 
         #Autenticación con el token del Registry (sustituye al REGISTRO de la Release 1)
         case "AUTH":
@@ -592,7 +615,7 @@ def tratar_mensaje_estacion(mensaje, direccion, conexion, buzon_salida):
     procesar_pendientes(lista_pendientes, direccion, conexion, buzon_salida)
 
 
-#Da de alta la estación en Central (con REGISTRO o tras un AUTH correcto) y le contesta con el mensaje respuesta
+#Da de alta la estación en Central tras un AUTH correcto y le contesta con el mensaje respuesta (AUTH_OK)
 def dar_de_alta(id_estacion, ubicacion, direccion, conexion, buzon_salida, lista_pendientes, respuesta):
     estado_previo = db_manager.obtener_estado(id_estacion)
     #Si se registra de nuevo con un riego abierto, el registro lo corta: lo cerramos para no perder lo regado
@@ -854,6 +877,11 @@ def activar(id_estacion, conexion):
     if db_manager.obtener_estado(id_estacion) != "PARADA":
         print(f"[ACTIVAR] La estación {id_estacion} no está bloqueada")
         return pendientes
+    # Una estación con la clave revocada solo vuelve al servicio autenticándose de nuevo desde su menú
+    sesion = sesiones.get(conexion)
+    if sesion and sesion["clave"] is None:
+        print(f"[ACTIVAR] La estación {id_estacion} tiene la clave revocada: debe autenticarse de nuevo")
+        return pendientes
 
     if comprobar_ack(conexion, f"ACTIVAR#{id_estacion}", pendientes):
         db_manager.desbloquear_estacion(id_estacion)
@@ -863,6 +891,95 @@ def activar(id_estacion, conexion):
         print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
         raise EstacionInalcanzable(f"La estación {id_estacion} no acusó ACTIVAR")
     return pendientes
+
+
+def revocar(id_estacion, conexion):
+    pendientes = []
+    sesion = sesiones.get(conexion)
+    if not sesion or sesion["clave"] is None:
+        print(f"[REVOCAR] La estación {id_estacion} no tiene una clave activa (no se ha autenticado o ya está revocada)")
+        return pendientes
+
+    # Leemos ANTES de cambiar el estado: poner_fuera_de_servicio borra el operario
+    estado = db_manager.obtener_estado(id_estacion)
+    operario = db_manager.obtener_operario(id_estacion)
+
+    # REVOCAR va cifrado con la clave que se va a revocar: así la estación sabe que es Central quien lo manda
+    acusado = comprobar_ack(conexion, f"REVOCAR#{id_estacion}", pendientes)
+
+    # La revocación se aplica aunque la estación no la acuse: si no, bastaría con no contestar para conservar la clave
+    sesion["clave"] = None
+    sesion["incidencia"] = False
+    db_manager.revocar_clave(id_estacion)
+    riego = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_REVOCACION)
+    db_manager.poner_fuera_de_servicio(id_estacion)
+    detalle = f" Riego cortado: {texto_resumen(riego)}." if riego else ""
+    print(f"[REVOCAR] Clave de la estación {id_estacion} revocada: queda fuera de servicio hasta que se autentique de nuevo")
+    auditar("CENTRAL", None, "REVOCACION", "OK", f"Clave de la estación {id_estacion} revocada: fuera de servicio.{detalle}")
+    if estado == "REGANDO" and operario:
+        notificar_operario(f"ERROR#{operario}#Riego interrumpido por CENTRAL: clave de la estación {id_estacion} revocada.{detalle}")
+
+    if not acusado:
+        print(f"[ERROR DE CONEXIÓN] La estación {id_estacion} no responde")
+        raise EstacionInalcanzable(f"La estación {id_estacion} no acusó REVOCAR")
+    return pendientes
+
+
+#Se ejecuta en el hilo de la estación cuando el Registry la ha dado de baja estando conectada
+def dar_de_baja(id_estacion, conexion):
+    pendientes = []
+    # Leemos ANTES de borrarla
+    estado = db_manager.obtener_estado(id_estacion)
+    operario = db_manager.obtener_operario(id_estacion)
+    riego = db_manager.cerrar_riego(id_estacion, db_manager.MOTIVO_BAJA)
+
+    # Le avisamos cifrado (si tiene la clave revocada no hay con qué: solo se cierra la conexión)
+    sesion = sesiones.get(conexion)
+    if sesion and sesion["clave"]:
+        comprobar_ack(conexion, f"BAJA#{id_estacion}", pendientes)
+
+    db_manager.borrar_estacion(id_estacion)
+    # La quitamos de las conectadas ANTES de cerrar: así el finally de manejar_hilo no la intenta marcar DESCONECTADA
+    coleccion_buzones.pop(id_estacion, None)
+    bajas_en_curso.discard(id_estacion)
+    detalle = f" Riego cortado: {texto_resumen(riego)}." if riego else ""
+    print(f"[BAJA] La estación {id_estacion} se ha dado de baja en el Registry: se desconecta y se borra.{detalle}")
+    auditar("CENTRAL", None, "BAJA", "OK", f"Estación {id_estacion} dada de baja en el Registry: desconectada y borrada.{detalle}")
+    if estado == "REGANDO" and operario:
+        notificar_operario(f"ERROR#{operario}#Riego interrumpido: la estación {id_estacion} se ha dado de baja.{detalle}")
+    # Error de red a propósito: manejar_hilo sale del bucle y cierra la conexión
+    raise ConnectionAbortedError(f"Estación {id_estacion} dada de baja")
+
+
+#########################################################################
+# Vigilancia de la base de datos compartida
+#########################################################################
+def vigilar_bd():
+    #El Registry y API_Central son otros procesos: lo que cambian en la BD no nos llega por ningún mensaje,
+    #así que lo revisamos cada segundo
+    while True:
+        try:
+            comprobar_bajas()
+        except Exception as e:
+            #un fallo puntual (BD ocupada...) no debe parar la vigilancia
+            print(f"[ERROR INTERNO] Vigilancia de la BD: {type(e).__name__}: {e}")
+        time.sleep(INTERVALO_VIGILANCIA)
+
+
+def comprobar_bajas():
+    for id_estacion in db_manager.estaciones_sin_credenciales():
+        buzon = coleccion_buzones.get(id_estacion)
+        if buzon:
+            #conectada: el socket es de su hilo, así que le dejamos la orden en el buzón (una sola vez)
+            if id_estacion not in bajas_en_curso:
+                bajas_en_curso.add(id_estacion)
+                buzon.put(("BAJA", "CENTRAL", id_estacion))
+        else:
+            #no conectada: basta con borrarla de la BD (y olvidar una orden de baja que no llegó a ejecutarse)
+            bajas_en_curso.discard(id_estacion)
+            db_manager.borrar_estacion(id_estacion)
+            print(f"[BAJA] La estación {id_estacion} (no conectada) se ha dado de baja en el Registry: se borra")
+            auditar("CENTRAL", None, "BAJA", "OK", f"Estación {id_estacion} dada de baja en el Registry (no estaba conectada): borrada")
 
 
 #########################################################################
@@ -875,6 +992,7 @@ ACCIONES_MENU = {
     "3": "PETICION_PARADA",
     "4": "BLOQUEAR",
     "5": "ACTIVAR",
+    "6": "REVOCAR",
 }
 
 
@@ -910,6 +1028,7 @@ def menu_central():
         print("3. Detener riego       (ID de estación, o * para todas)")
         print("4. Bloquear estación   (ID de estación, o * para todas)")
         print("5. Activar estación    (ID de estación, o * para todas)")
+        print("6. Revocar clave       (ID de estación, o * para todas)")
         print("========================================")
 
         opcion = input("Selecciona una opción:\n").strip()
@@ -918,7 +1037,7 @@ def menu_central():
             case "1":
                 panel.mostrar_panel()
                 
-            case "2" | "3" | "4" | "5":
+            case "2" | "3" | "4" | "5" | "6":
                 id_estacion = input("ID de la estación (* = todas las conectadas): ").strip()
                 orden_menu(ACCIONES_MENU[opcion], id_estacion)
 
