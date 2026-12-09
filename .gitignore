@@ -19,6 +19,8 @@ Thumbs.db
 laboratorio.env
 *.pem
 *.key
+# Certificados de cada servidor (scripts/generar_certificado.sh): el .crt se copia del servidor a los PC, no va en git
+certs/
 
 # ==========================================
 # Python
