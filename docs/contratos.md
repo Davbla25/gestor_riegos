@@ -266,14 +266,20 @@ HTTP en el puerto 8000. Responde JSON y permite CORS (la llama el navegador desd
 
 | Ruta | Devuelve |
 | :-- | :-- |
-| `GET /estaciones` | Lista: `id`, `ubicacion`, `estado`, `operario`, `caudal`, `volumen`, `registrada`, `token` (`VIGENTE`/`CADUCADO`/`SIN_TOKEN`), `clave` (`ACTIVA`/`REVOCADA`/`SIN_CLAVE`), `alerta_clima`, `incidencia` |
+| `GET /estaciones` | Lista: `id`, `ubicacion`, `estado`, `operario`, `caudal`, `volumen`, `registrada`, `token` (`VIGENTE`/`CADUCADO`/`SIN_TOKEN`), `token_caduca` (ISO), `clave` (`ACTIVA`/`REVOCADA`/`SIN_CLAVE`), `alerta_clima`, `incidencia` |
 | `GET /estaciones/{id}` | Lo mismo de una WS |
 | `GET /operarios` | `id`, `nombre` |
-| `GET /riegos?en_curso=1` | Riegos en curso (sin el filtro, el histórico): `id_estacion`, `operario`, `inicio`, `volumen` |
+| `GET /riegos?en_curso=1` | Riegos en curso (sin el filtro, el histórico, el más reciente primero): `id_estacion`, `operario`, `inicio`, `fin`, `volumen`, `motivo_fin` (fechas en ISO) |
 | `GET /clima` | Por WS: `ciudad`, `temperatura`, `condicion`, `alerta`, `disponible`, `mensaje`, `actualizado` |
 | `GET /eventos?ultimos=50` | Últimos eventos de la auditoría (mensajes, errores y alertas para el Front) |
 
 Nunca devuelve tokens ni claves, solo su estado.
+
+- En `/estaciones` salen también las WS dadas de alta en el Registry que aún no se han autenticado: `estado` es `null`.
+- `incidencia` es `true` si el último evento `ERROR_CIFRADO` de la WS en la auditoría es un error y la WS está conectada.
+- `/riegos` y `/eventos` aceptan `?ultimos=N` (1 a 500, por defecto 100); fuera de rango: `400`.
+- Errores siempre en JSON (`{"error": "..."}`): `404` ruta o WS inexistente, `405` método no permitido,
+  `503` si la BD no está disponible (por ejemplo, si Central aún no ha creado sus tablas).
 
 **Escritura** (cabecera `X-API-Key` con `API_CENTRAL_KEY`; sin ella: `401`):
 
