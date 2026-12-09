@@ -24,6 +24,7 @@ PLAZO_ACK = 3.0
 TICK = 0.2
 INTERVALO_REINTENTO = 2.0   #segundos entre intentos de conexión con la Central
 PLAZO_AUTH = 8.0            #segundos que esperamos la respuesta al AUTH
+INTERVALO_AVISOS = 10.0     #un aviso que se repite (error de cifrado) se muestra como mucho cada estos segundos
 
 token_actual = None #token del registry (solo en memoria)
 cola_menu = queue.Queue() #órdenes del menú para el bucle principal
@@ -279,6 +280,8 @@ def menu(args):
 
 
 def WM_WS_M(args):
+    #el bucle principal también puede borrar el token (cuando la Central nos da de baja)
+    global token_actual
     IP_CENTRAL, PUERTO_CENTRAL = args.central
     IP_LOCAL, PUERTO_LOCAL = args.ip_local, args.puerto_local
     ID_ESTACION, UBICACION = args.id, args.ubicacion
@@ -308,6 +311,9 @@ def WM_WS_M(args):
     #para mostrar cada aviso una sola vez y no llenar la pantalla en cada reintento
     aviso_central = None
     incidencia_cifrado = False
+    t_aviso_engine = t_aviso_error = -INTERVALO_AVISOS
+    #True mientras el Engine cifre con una clave distinta de la nuestra (para avisar cuando se recupere)
+    engine_clave_distinta = False
 
     averia = False
     bloqueada = False
@@ -338,6 +344,8 @@ def WM_WS_M(args):
                         else:
                             clave, incidencia_cifrado = nueva_clave, False
                             print(f"{VERDE}[AUTENTICACIÓN] Autenticada de nuevo en WM_Central: clave de cifrado nueva recibida{RESET}")
+                            #el Engine cifra con la misma clave lo que manda a la Central
+                            reenviar_al_engine(conexion_engine, f"CLAVE#{ID_ESTACION}#{clave}")
                     except OSError as e:
                         print(f"{ROJO}[CAÍDA DE CENTRAL] Se perdió conexión con WM_Central: {e}{RESET}")
                         central_conectada, clave = False, None
@@ -367,6 +375,7 @@ def WM_WS_M(args):
                     else:
                         clave, incidencia_cifrado = nueva_clave, False
                         print(f"{VERDE}[INFO] Conectada y autenticada en WM_Central: clave de cifrado recibida{RESET}")
+                        reenviar_al_engine(conexion_engine, f"CLAVE#{ID_ESTACION}#{clave}")
                         central_conectada = True
                         estado_enviado = None
                         aviso_central = None
@@ -387,6 +396,9 @@ def WM_WS_M(args):
                     conexion_engine.settimeout(1.0)
                     t_respuesta = ahora
                     print(f"{VERDE}[INFO] Engine conectado desde {direccion}{RESET}")
+                    #si ya estamos autenticadas, el Engine (recién arrancado) necesita la clave para hablar con la Central
+                    if clave:
+                        reenviar_al_engine(conexion_engine, f"CLAVE#{ID_ESTACION}#{clave}")
                     if bloqueada:
                         reenviar_al_engine(conexion_engine, "BLOQUEAR")
                 except BlockingIOError:
@@ -410,12 +422,27 @@ def WM_WS_M(args):
                                 else:
                                     print(f"{VERDE}[INFO LOCAL] El Engine reporta estado OK{RESET}")
                         else:
+                            #El Engine cifra con su clave lo que va a la Central: se reenvía tal cual (contratos, apartado 7)
                             para_central = mensaje_engine
+                            #Solo lo desciframos para mostrarlo. Si no se puede, el Engine usa una clave distinta a la nuestra
+                            texto_engine = None
+                            if clave:
+                                try:
+                                    texto_engine = cifrado.descifrar(clave, mensaje_engine)
+                                    if engine_clave_distinta:
+                                        engine_clave_distinta = False
+                                        print(f"{VERDE}[CIFRADO] El Engine vuelve a cifrar con la clave correcta: comunicación recuperada{RESET}")
+                                except cifrado.ClaveIncorrecta:
+                                    engine_clave_distinta = True
+                                    if ahora - t_aviso_engine > INTERVALO_AVISOS:
+                                        print(f"{ROJO}[CIFRADO] El Engine cifra con una clave distinta: WM_Central no entenderá sus mensajes{RESET}")
+                                        t_aviso_engine = ahora
+                            partes = texto_engine.split('#') if texto_engine else [""]
                             if partes[0] == "INICIAR_RIEGO":
                                 print(f"{VERDE}[ACCIÓN LOCAL] El Engine ha iniciado el riego manualmente{RESET}")
                             elif partes[0] == "FIN_RIEGO":
-                                print(f"{AZUL}[ACCIÓN LOCAL] El Engine ha detenido el riego manualmente{RESET}")
-                            elif partes[0] == "METRICAS":
+                                print(f"{AZUL}[ACCIÓN LOCAL] El Engine ha detenido el riego{RESET}")
+                            elif partes[0] == "METRICAS" and len(partes) >= 4:
                                 print(f"{AZUL}[MÉTRICAS] Reenviando métricas: Caudal {partes[2]} L/m - Vol: {partes[3]} L{RESET}")
 
                     if ahora - t_salud >= INTERVALO_SALUD:
@@ -436,11 +463,10 @@ def WM_WS_M(args):
             # --- 4. COMUNICACIÓN CON CENTRAL (Solo si está conectada) ---
             if central_conectada:
                 try:
-                    if para_central:
-                        print(f"{AZUL}[PUENTE] Reenviando a Central: {para_central}{RESET}")
-                        #PROVISIONAL hasta el paso 4: el Engine todavía manda sus mensajes en claro y los cifra el Monitor.
-                        #Cuando el Engine cifre con su clave (contratos, apartado 7), se reenviarán tal cual, sin tocarlos
-                        if not enviar_a_central(cliente, para_central, cola_ordenes, clave):
+                    #Sin clave (revocada) no se envía nada: la Central lo ignoraría y tampoco debe viajar en claro.
+                    #El mensaje del Engine ya va cifrado, así que se reenvía sin clave (si no, se cifraría dos veces)
+                    if para_central and clave:
+                        if not enviar_a_central(cliente, para_central, cola_ordenes):
                             raise ConnectionError("Fallo al enviar trama a la Central")
 
                     if conexion_engine is None and (ahora - t_desconexion < 3.0):
@@ -448,7 +474,10 @@ def WM_WS_M(args):
                     else:
                         estado = "FUGA" if (averia or conexion_engine is None) else "OK"
                         
-                    if estado == "OK" and estado_enviado == "FUGA":
+                    if not clave:
+                        #clave revocada: no se envía nada hasta autenticarse de nuevo (opción 2 del menú)
+                        pass
+                    elif estado == "OK" and estado_enviado == "FUGA":
                         #En la Release 1 se mandaba REGISTRO para salir de FUGA. Ahora el REGISTRO sin token desaparece
                         #(contratos, apartado 14): nos autenticamos otra vez, que hace lo mismo en la Central y nos da clave nueva
                         print(f"{VERDE}[RECUPERACIÓN] Avería resuelta: autenticando de nuevo la estación{RESET}")
@@ -458,6 +487,7 @@ def WM_WS_M(args):
                             quiere_conectar = False
                             raise ConnectionError("autenticación rechazada")
                         clave, incidencia_cifrado = nueva_clave, False
+                        reenviar_al_engine(conexion_engine, f"CLAVE#{ID_ESTACION}#{clave}")
                         estado_enviado = "OK"
                         t_latido = ahora
                         bloqueada = False
@@ -513,10 +543,28 @@ def WM_WS_M(args):
                             if not reenviar_al_engine(conexion_engine, "FIN_RIEGO"):
                                 enviar_a_central(cliente, f"FIN_RIEGO#{ID_ESTACION}", cola_ordenes, clave)
                         elif accion == "ERROR_CIFRADO":
-                            #la Central no entiende lo que le mandamos: nuestra clave no es la suya
-                            print(f"{ROJO}[CIFRADO] WM_Central no puede descifrar nuestros mensajes: mensajes con WM_Central no comprensibles{RESET}")
+                            #la Central no entiende lo que le mandamos (normalmente el Engine tiene otra clave).
+                            #Llega con cada mensaje que falla: lo mostramos como mucho cada INTERVALO_AVISOS segundos
+                            if ahora - t_aviso_error > INTERVALO_AVISOS:
+                                print(f"{ROJO}[CIFRADO] WM_Central no puede descifrar nuestros mensajes: mensajes con WM_Central no comprensibles{RESET}")
+                                t_aviso_error = ahora
                             #contratos, apartado 7: el Engine también lo muestra
                             reenviar_al_engine(conexion_engine, f"ERROR_CIFRADO#{ID_ESTACION}")
+                        elif accion == "REVOCAR":
+                            #Central ha borrado nuestra clave: fuera de servicio. La conexión sigue abierta, pero NO nos
+                            #autenticamos solos: hay que hacerlo desde el menú (contratos, apartado 6.4)
+                            print(f"{ROJO}[REVOCACIÓN] WM_Central ha revocado la clave de la estación: queda FUERA DE SERVICIO. "
+                                  f"Autentícate de nuevo (opción 2) para recuperar el servicio{RESET}")
+                            clave = None
+                            reenviar_al_engine(conexion_engine, f"SIN_CLAVE#{ID_ESTACION}")
+                        elif accion == "BAJA":
+                            #ya no estamos en el Registry: Central nos desconecta y el token ya no vale (contratos, apartado 6.6)
+                            print(f"{ROJO}[BAJA] Estación dada de baja en el sistema: WM_Central cierra la conexión{RESET}")
+                            reenviar_al_engine(conexion_engine, f"SIN_CLAVE#{ID_ESTACION}")
+                            token_actual, clave, quiere_conectar = None, None, False
+                            central_conectada = False
+                            cliente.close()
+                            cliente = None
                         elif accion == "BLOQUEAR":
                             bloqueada = True
                             print(f"{AMARILLO}[ORDEN RECIBIDA] Estación FUERA DE SERVICIO por orden de la Central{RESET}")
@@ -540,7 +588,8 @@ def WM_WS_M(args):
             
     finally:
         if cliente:
-            if central_conectada:
+            #con la clave revocada no se despide: la Central lo ignoraría y no debe ir en claro
+            if central_conectada and clave:
                 try:
                     print(f"{AMARILLO}[CIERRE] Avisando a la Central de la desconexión...{RESET}")
                     mensaje_despedida = f"ESTADO#{ID_ESTACION}#DESCONECTADA"

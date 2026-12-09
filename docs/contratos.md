@@ -241,12 +241,17 @@ Igual que en la Release 1, más:
 
 | Mensaje | Sentido | Significado |
 | :-- | :-- | :-- |
-| `CLAVE#<id>#<clave>` | Monitor → Engine | Clave para cifrar y descifrar |
-| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada, baja o conexión perdida: cierra la válvula si regaba y no opera |
+| `CLAVE#<id>#<clave>` | Monitor → Engine | Clave para cifrar lo que manda a Central. Se envía tras cada `AUTH_OK` y cuando el Engine se (re)conecta al Monitor |
+| `SIN_CLAVE#<id>` | Monitor → Engine | Clave revocada o estación dada de baja: cierra la válvula si regaba y no opera |
 | `ERROR_CIFRADO#<id>` | Monitor → Engine | Central no entiende los mensajes: el Engine lo muestra |
 
-- El Engine cifra sus mensajes (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`, `LATIDO`…) y descifra las órdenes de Central.
+- El Engine cifra todo lo que va a Central (`METRICAS`, `FIN_RIEGO`, `AUTORIZA_RIEGO`, `INICIAR_RIEGO`, `LATIDO`…).
   El Monitor cifra los suyos (`ESTADO`) y reenvía los del Engine sin tocarlos.
+- **Las órdenes de Central las descifra el Monitor** y se las pasa al Engine en claro, como en la Release 1
+  (`INICIAR_RIEGO`, `FIN_RIEGO`, `BLOQUEAR`, `ACTIVAR`). El enunciado solo pide que el Engine cifre lo que envía a Central,
+  y así el Engine no tiene que distinguir órdenes cifradas de las locales.
+- **Si se cae la conexión con Central no hay `SIN_CLAVE`**: el Engine conserva su clave y sigue regando, como en la
+  Release 1 (Central recupera el riego al volver). Al reconectar, el Monitor se autentica y le pasa la clave nueva con `CLAVE`.
 - Menú del Engine: opción nueva **"Alterar la clave"** (la cambia solo en el Engine), para probar el caso de la guía.
   Otra opción la restaura.
 - La comunicación Monitor ↔ Engine es local (mismo PC) y va en claro.
