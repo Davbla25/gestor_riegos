@@ -14,7 +14,13 @@ jobs:
           key: ${{ secrets.SSH_KEY }}
           script: |
             cd gestor_riegos
-            git pull origin main
+            # Dejamos la copia del servidor exactamente igual que main en GitHub. Con "git pull" fallaría (o mezclaría)
+            # si se reescribe el historial. reset --hard no toca .env ni certs/, porque git los ignora
+            if ! git fetch origin main || ! git reset --hard origin/main; then
+              echo "[ERROR] No se ha podido actualizar el código desde GitHub: no se despliega"
+              exit 1
+            fi
+            git log -1 --oneline
             # Antes de apagar nada comprobamos que el servidor tiene lo que no está en git:
             # si falta algo, el sistema que ya funciona se queda como está y el despliegue falla con el motivo
             for fichero in certs/central.crt certs/central.key .env; do
