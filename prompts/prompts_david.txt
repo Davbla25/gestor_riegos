@@ -328,3 +328,55 @@ Esto es todo el código que tiene nuestra práctica. Creo que es bastante difini
 ```
 puedes pasarme el historial con todos los promts que te he mandado? Los exigen para la memoria
 ```
+
+---
+
+# Release 2: seguridad, API REST y clima
+
+Conversación con Claude (Anthropic) durante el desarrollo de la parte de David: **WM_Central**, la base de datos, **API_Central**, el cifrado, la auditoría y el despliegue en AWS.
+
+**Convenciones de esta parte**
+
+- A diferencia de la Release 1, esta es una **selección resumida**: los prompts están agrupados por tema y redactados de forma breve, no copiados literalmente.
+- No se incluyen las confirmaciones ni los mensajes para pasar de un trozo de código al siguiente.
+
+## Planificación y reparto
+
+- Lee los enunciados y el código de la Release 1 para preparar la Release 2. Iremos poco a poco, en trozos manejables, para no perder el hilo.
+- La práctica es en parejas y en la Release 1 yo hice la Central y la BD. ¿Cómo recomiendas dividir el trabajo?
+- ¿Por qué propones ese algoritmo de cifrado? ¿Qué otras opciones hay para esta aplicación?
+- Mi compañera propone un LATIDO cifrado del Engine cada 5 s y que la Central desconecte a una estación si se da de baja. Añádelo a los contratos.
+
+## Central, base de datos y API_Central
+
+- ¿Se solucionó el problema de que una estación desaparezca sin cerrar bien el socket? Es de la Release 1 y hay que resolverlo antes de seguir.
+- Empecemos con mi parte, trozo a trozo. El objetivo es cumplir todos los puntos de la guía de corrección.
+- ¿Por qué hace falta cambiar la base de datos? ¿Compartirla no puede provocar cuellos de botella?
+- ¿El modo WAL es una especie de semáforo?
+- ¿Tenemos suficiente información para hacer API_Central o hay que esperar a la parte de Aitana?
+- Si llega una alerta de clima con un riego en curso, la Central debe mandar FIN_RIEGO.
+
+## Despliegue
+
+- Quiero que cada despliegue empiece con una base de datos nueva.
+- ¿Cómo despliego desde el laboratorio si la conexión con AWS la hago desde el Mac?
+- Desde mi equipo unos puertos salen abiertos y otros bloqueados, ¿qué pasa? [Adjunto: resultado de la comprobación de puertos.]
+- ¿Qué hay que copiar en los PC de clase para poder desplegar?
+- ¿Cómo tiro abajo los diferentes servicios de AWS para probar las caídas?
+
+## Repaso del código y preparación de la defensa
+
+- ¿Hay algo que no pida la práctica y se pueda quitar para simplificar el código?
+- Explícame cómo funcionan los cifrados y los tokens, que es la mayor novedad.
+- Vamos código por código. ¿Qué hemos añadido a la BD respecto a la Release 1 y cómo quedan las tablas?
+- En la función cifrar_mensaje, ¿qué hace exactamente `if sesion["clave"] is None`?
+- ¿Tenemos algún límite de estaciones conectadas a la vez? ¿Y de ciudades?
+- ¿Qué es TLS, cómo funciona y por qué lo usamos? ¿Y el certificado autofirmado?
+- ¿Cómo funciona el cifrado asimétrico? ¿Qué diferencias hay entre AES y RSA? Entonces, ¿por qué usamos Fernet?
+- ¿La conexión entre el Monitor y la Central es HTTPS?
+
+## Memoria
+
+- Lee la memoria y dime cómo la ves.
+- Corrige el texto y sus incoherencias con el código, y ponle portada e índice.
+- Ayúdame con las capturas de las pruebas.
