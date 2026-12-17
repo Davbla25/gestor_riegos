@@ -74,3 +74,101 @@ Auto-recuperación de clientes (FO):
 Depuración de errores (Scope de variables):
 
 "¿Por qué obtengo un UnboundLocalError: cannot access local variable en Python y cómo se relaciona esto con la indentación de los bloques condicionales?"
+
+#########################################################################
+Release 2: seguridad, API REST y clima
+#########################################################################
+
+Organización del trabajo:
+
+"Tengo una práctica de Sistemas Distribuidos que amplía gestor_riegos. Te paso el enunciado y la guía de corrección: teniendo en cuenta que en la Release 1 hice la WS y el FO, ¿cuál sería el reparto correcto con mi compañero?"
+
+"Mi compañero propone repartir por lado de la conexión: él lo que vive en la nube y yo lo que se ejecuta en el laboratorio. ¿Qué te parece este reparto?"
+
+Metodología de aprendizaje:
+
+"Voy a hacer yo WM_Registry y quiero que sea un proceso lo más didáctico posible: quiero intentar programar y aprender. ¿Por dónde puedo empezar?"
+
+API REST con Flask (WM_Registry):
+
+"Para empezar por lo básico, ¿tengo que crear un archivo nuevo para el Registry?"
+
+"¿Qué significa cada parámetro al arrancar el servidor de Flask?"
+
+"He instalado Flask pero el editor no resuelve el import. ¿Está en el mismo entorno virtual que el resto del proyecto? ¿Qué tengo que arreglar?"
+
+"¿Cómo hago la función que consulta una estación por su ID?"
+
+"Ya tengo la ruta escrita: revísala y corrígeme los errores."
+
+Almacenamiento seguro de tokens:
+
+"¿Qué es la sal (salt) de un hash y cómo la añadirías al guardar los tokens? ¿Es demasiado para esta práctica?"
+
+Pruebas de la API con Postman:
+
+"Quiero escribir yo la colección de Postman del Registry: explícame paso a paso qué tengo que hacer."
+
+"No puedo crear la colección en Postman. Ya he iniciado sesión, ¿qué hago ahora?"
+
+"¿Tengo que escribir un script de test para cada tipo de petición, o va todo dentro del mismo script?"
+
+"He exportado la colección: revisa el JSON. ¿Por qué solo falla la primera petición?"
+
+Monitor: registro, TLS y autenticación:
+
+"Ya tengo el menú del Monitor para darse de alta, renovar el token y darse de baja: revísalo."
+
+"¿Cómo implemento el TLS y la autenticación con token entre el Monitor y la Central? ¿Cuántos pasos son en principio?"
+
+"Ya he corregido el código del cifrado entre el Monitor y el Engine: revísalo."
+
+Trabajo en equipo con Git:
+
+"Me he traído un cambio que ha hecho mi compañero en su rama: ¿qué hace y por qué puede ser importante para el trabajo?"
+
+"¿Cómo lo dejo apuntado en el documento de contratos para que quede constancia y mi compañero lo pueda leer?"
+
+"¿Con hacer push no vale? ¿No puedo hacer un merge de mi rama con develop y ya?"
+
+"De lo mío, ¿hay algo que le haga falta a mi compañero para seguir con su parte?"
+
+"¿Cómo llamarías al commit con lo hecho hasta aquí?"
+
+Datos meteorológicos (WM_W y OpenWeather):
+
+"¿Qué queda pendiente? Todavía no tengo la API key de OpenWeather."
+
+"¿Cómo compruebo si mi API key de OpenWeather ya está activa sin escribirla en el código?"
+
+"Esta es la respuesta de OpenWeather para mi ciudad: ¿qué campos necesito para decidir si hay alerta de clima?"
+
+"¿Cómo cambio la ciudad que vigila cada estación mientras WM_W está en marcha?"
+
+Auditoría (FO):
+
+"¿Cómo envío la IP del operario junto a sus peticiones por Kafka para que la Central la registre en la auditoría?"
+
+"Ya he corregido el FO: pruébalo."
+
+Panel web (Front):
+
+"¿Qué queda aparte del Front?"
+
+"¿Cómo hago una página web que consulte API_Central y muestre el estado del sistema y los errores?"
+
+Despliegue en el laboratorio:
+
+"¿Qué hay que cambiar en los scripts de lanzamiento del laboratorio para la Release 2?"
+
+"¿De dónde saco la IP de AWS, la API key del Registry y el certificado central.crt? laboratorio.env no se sube a git porque lleva la API key."
+
+"¿De dónde saco la API_CENTRAL_KEY?"
+
+"¿Cómo arranco el sistema en el ordenador del laboratorio?"
+
+Diseño y preparación de la revisión:
+
+"Dame todas las decisiones de diseño que hemos tomado."
+
+"Dentro de dos días tengo la revisión y los profesores preguntan por cada línea del código. Repasemos lo que he hecho yo paso a paso, con preguntas tipo examen, para que me sepa mi código a la perfección."
